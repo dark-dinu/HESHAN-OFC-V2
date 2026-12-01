@@ -1,268 +1,465 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#0b0710">
-<title>HESHAN OFC | Link your WhatsApp</title>
-<meta name="description" content="Link your WhatsApp to HESHAN OFC MD bot with a pairing code or QR code.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;800&family=Noto+Sans+Sinhala:wght@400;600&display=swap" rel="stylesheet">
-<style>
-:root{
-  --bg:#0b0710; --panel:rgba(22,14,28,.82); --line:rgba(255,255,255,.09);
-  --red:#ff2d4b; --red2:#b3122b; --gold:#f7c25a; --green:#2ee6a0; --text:#f6f2f7; --mute:#a99fb2;
-  --font:'Outfit','Noto Sans Sinhala',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
-}
-*{box-sizing:border-box;margin:0;padding:0}
-html{scroll-behavior:smooth}
-body{
-  font-family:var(--font);color:var(--text);min-height:100vh;
-  background:
-    radial-gradient(60rem 40rem at 8% -10%,rgba(255,45,75,.28),transparent 60%),
-    radial-gradient(50rem 36rem at 100% 100%,rgba(46,230,160,.13),transparent 60%),
-    var(--bg);
-  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
-  overflow-x:hidden;
-}
-#snow{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
-.lights{position:fixed;top:0;left:0;right:0;height:26px;z-index:3;display:flex;justify-content:space-between;padding:0 6px;pointer-events:none}
-.lights i{width:9px;height:9px;border-radius:50%;margin-top:6px;animation:blink 2.4s infinite;box-shadow:0 0 10px currentColor}
-.lights i:nth-child(4n+1){color:#ff2d4b;background:#ff2d4b}
-.lights i:nth-child(4n+2){color:#f7c25a;background:#f7c25a;animation-delay:.6s}
-.lights i:nth-child(4n+3){color:#2ee6a0;background:#2ee6a0;animation-delay:1.2s}
-.lights i:nth-child(4n){color:#6aa8ff;background:#6aa8ff;animation-delay:1.8s}
-@keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
+const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const pino = require('pino');
+const QRCode = require('qrcode');
+const { EventEmitter } = require('events');
+const {
+    default: makeWASocket,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    makeCacheableSignalKeyStore,
+    Browsers,
+    delay
+} = require('@whiskeysockets/baileys');
 
-.wrap{position:relative;z-index:2;max-width:1080px;margin:0 auto;padding:56px 20px 36px;display:grid;gap:32px;grid-template-columns:1fr}
-@media(min-width:920px){.wrap{grid-template-columns:1.05fr .95fr;align-items:center;padding-top:72px;min-height:100vh}}
+const { connectDB, getSettings, updateSetting, getGroup, AuthModel } = require('./lib/database');
+const { useMongoDBAuthState } = require('./auth');
+const { jidNum, runtime, getQuoted, getMentioned, unwrap } = require('./lib/utils');
 
-/* hero */
-.brand{display:flex;align-items:center;gap:12px;margin-bottom:22px}
-.logo{width:48px;height:48px;border-radius:14px;display:grid;place-items:center;font-size:26px;background:linear-gradient(145deg,var(--red),var(--red2));box-shadow:0 8px 28px rgba(255,45,75,.45)}
-.brand b{font-size:15px;letter-spacing:.3px;color:var(--gold)}
-.brand span{display:block;font-size:12px;color:var(--mute)}
-h1{font-size:clamp(40px,7vw,68px);line-height:1;font-weight:800;letter-spacing:-1.5px;margin-bottom:16px}
-h1 em{font-style:normal;background:linear-gradient(120deg,#fff 10%,var(--red) 90%);-webkit-background-clip:text;background-clip:text;color:transparent}
-.lead{color:var(--mute);font-size:16px;line-height:1.65;max-width:46ch;margin-bottom:24px}
-.stats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:26px}
-.stat{padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.03);min-width:104px}
-.stat b{display:block;font-size:19px}
-.stat span{font-size:11.5px;color:var(--mute)}
-.feat{display:flex;flex-wrap:wrap;gap:8px}
-.chip{font-size:12.5px;padding:7px 12px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:#e6dfeb}
+const app = express();
+const PORT = process.env.PORT || 3000;
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
 
-/* card */
-.card{background:var(--panel);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(255,45,75,.4);border-radius:24px;padding:24px;box-shadow:0 30px 80px rgba(0,0,0,.55),0 0 50px rgba(255,45,75,.12)}
-.status{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:12px;background:rgba(0,0,0,.35);border:1px solid var(--line);font-size:13.5px;margin-bottom:18px}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--gold);box-shadow:0 0 10px var(--gold);animation:blink 1.6s infinite;flex:none}
-.dot.on{background:var(--green);box-shadow:0 0 12px var(--green);animation:none}
-.dot.off{background:#ff5d5d;box-shadow:0 0 10px #ff5d5d}
-.tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:5px;border-radius:14px;background:rgba(0,0,0,.4);margin-bottom:18px}
-.tab{padding:12px;border:0;border-radius:10px;background:transparent;color:var(--mute);font:600 14px var(--font);cursor:pointer;transition:.2s}
-.tab[aria-selected=true]{background:linear-gradient(135deg,var(--red),var(--red2));color:#fff;box-shadow:0 6px 20px rgba(255,45,75,.4)}
-.tab:focus-visible,.btn:focus-visible,input:focus-visible,.ghost:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
-.pane[hidden]{display:none}
-label{display:block;font-size:13px;color:var(--mute);margin-bottom:8px}
-input{width:100%;padding:15px 16px;border-radius:14px;border:1px solid rgba(255,255,255,.14);background:rgba(0,0,0,.4);color:#fff;font:600 18px var(--font);letter-spacing:1px;transition:.2s}
-input:focus{border-color:var(--red);box-shadow:0 0 0 4px rgba(255,45,75,.15);outline:none}
-.hint{font-size:12px;color:var(--mute);margin:8px 0 16px}
-.btn{width:100%;padding:15px;border:0;border-radius:14px;font:800 15px var(--font);letter-spacing:.4px;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--red),var(--red2));box-shadow:0 10px 30px rgba(255,45,75,.38);transition:.2s}
-.btn:hover{transform:translateY(-1px);box-shadow:0 14px 36px rgba(255,45,75,.5)}
-.btn:active{transform:scale(.985)}
-.btn:disabled{opacity:.55;cursor:wait;transform:none}
-.ghost{background:rgba(255,255,255,.07);border:1px solid var(--line);color:#fff;border-radius:12px;padding:11px 18px;font:600 13px var(--font);cursor:pointer}
-.ghost:hover{background:rgba(255,255,255,.13)}
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
 
-.result{margin-top:18px;padding:18px;border-radius:16px;border:1px dashed rgba(255,45,75,.55);background:rgba(255,45,75,.06);text-align:center}
-.result[hidden]{display:none}
-.rl{font-size:12.5px;color:var(--gold);margin-bottom:12px}
-.code{display:flex;justify-content:center;align-items:center;gap:6px;margin-bottom:12px;direction:ltr}
-.code span{width:clamp(28px,8.5vw,40px);height:clamp(40px,11vw,52px);display:grid;place-items:center;border-radius:10px;background:#07040a;border:1px solid rgba(255,255,255,.14);font:800 clamp(20px,6vw,28px) var(--font);color:#fff}
-.code .sep{width:10px;background:none;border:0;color:var(--mute)}
-.timer{font-size:12.5px;color:var(--mute);margin-bottom:12px}
-.timer b{color:#fff}
-.qrbox{background:#fff;padding:14px;border-radius:18px;display:inline-block;box-shadow:0 0 40px rgba(255,45,75,.35)}
-.qrbox img{display:block;width:min(260px,66vw);height:min(260px,66vw)}
-.steps{margin-top:18px;padding-top:16px;border-top:1px solid var(--line);font-size:13px;color:var(--mute);line-height:1.8;list-style:none}
-.steps li::before{content:"✓ ";color:var(--green)}
-.done{text-align:center;padding:14px 0 4px}
-.done .big{font-size:54px;margin-bottom:8px}
-.done h2{font-size:22px;margin-bottom:6px}
-.done p{color:var(--mute);font-size:14px;line-height:1.6}
-.foot{margin-top:18px;text-align:center;font-size:11.5px;color:#7d7387}
+// ---------- runtime state ----------
+let sock = null;
+let generation = 0;           // identifies the current socket, stale sockets are ignored
+let isConnected = false;
+let latestQR = null;
+let starting = null;          // promise lock for startBot
+let pairingMode = false;      // true while a fresh link is in progress
+let reconnectTimer = null;
+let presenceTimer = null;
+const bus = new EventEmitter();
+const commands = new Map();
+const msgStore = new Map();   // small cache for anti-delete
+const MSG_STORE_MAX = 400;
+const BAD_WORDS = ['fuck', 'bitch', 'asshole', 'pakaya', 'huththa', 'ponnaya', 'hukanna', 'wesi', 'kariya'];
 
-#toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translate(-50%,30px);opacity:0;z-index:10;background:#1c1224;border:1px solid var(--line);padding:12px 18px;border-radius:12px;font-size:13.5px;transition:.3s;max-width:90vw;text-align:center}
-#toast.show{opacity:1;transform:translate(-50%,0)}
-#toast.err{border-color:#ff5d5d}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-</style>
-</head>
-<body>
-<canvas id="snow" aria-hidden="true"></canvas>
-<div class="lights" aria-hidden="true"></div>
+process.on('unhandledRejection', (e) => console.error('⚠️ UnhandledRejection:', e?.message || e));
+process.on('uncaughtException', (e) => console.error('⚠️ UncaughtException:', e?.message || e));
 
-<main class="wrap">
-  <section>
-    <div class="brand">
-      <div class="logo" aria-hidden="true">🎄</div>
-      <div><b>MR HESHAN MD TECH WEB</b><span>Merry Christmas • MD Engine v3</span></div>
-    </div>
-    <h1>HESHAN <em>OFC</em><br>WhatsApp Bot</h1>
-    <p class="lead">Link your WhatsApp in under a minute. Pick a pairing code or scan a QR, and your bot goes live with downloaders, group tools, stickers, AI chat and more.</p>
-    <div class="stats">
-      <div class="stat"><b id="sCmd">80+</b><span>Commands</span></div>
-      <div class="stat"><b id="sUp">--</b><span>Server uptime</span></div>
-      <div class="stat"><b>24/7</b><span>MongoDB session</span></div>
-    </div>
-    <div class="feat">
-      <span class="chip">👥 Group manager</span><span class="chip">🎵 Song &amp; video</span>
-      <span class="chip">🖼️ Stickers</span><span class="chip">🤖 AI chat</span>
-      <span class="chip">🛡️ Anti-link</span><span class="chip">👋 Welcome</span>
-      <span class="chip">👀 Auto status</span><span class="chip">📵 Anti-call</span>
-      <span class="chip">🌦️ Weather &amp; wiki</span><span class="chip">🎮 Fun games</span>
-    </div>
-  </section>
-
-  <section class="card" aria-label="Link device">
-    <div class="status"><span class="dot" id="dot"></span><span id="stText">Checking server...</span></div>
-
-    <div id="linkUI">
-      <div class="tabs" role="tablist">
-        <button class="tab" role="tab" id="tabPair" aria-selected="true" aria-controls="panePair">🔑 Pair code</button>
-        <button class="tab" role="tab" id="tabQr" aria-selected="false" aria-controls="paneQr">📷 QR code</button>
-      </div>
-
-      <div class="pane" id="panePair" role="tabpanel">
-        <label for="phone">WhatsApp number with country code</label>
-        <input id="phone" type="tel" inputmode="numeric" autocomplete="tel" placeholder="94719845166" maxlength="18">
-        <p class="hint">No + or spaces. A number starting with 0 is treated as Sri Lanka (94).</p>
-        <button class="btn" id="pairBtn">Get pairing code</button>
-        <div class="result" id="codeBox" hidden>
-          <div class="rl">Your linking code</div>
-          <div class="code" id="code" aria-live="polite"></div>
-          <div class="timer">Enter it within <b id="cd">60</b>s</div>
-          <button class="ghost" id="copyBtn">📋 Copy code</button>
-        </div>
-        <ul class="steps">
-          <li>Open WhatsApp → Settings → Linked devices</li>
-          <li>Tap Link a device → Link with phone number instead</li>
-          <li>Type the 8-character code above</li>
-        </ul>
-      </div>
-
-      <div class="pane" id="paneQr" role="tabpanel" hidden>
-        <button class="btn" id="qrBtn">Show QR code</button>
-        <div class="result" id="qrBox" hidden>
-          <div class="qrbox"><img id="qrImg" alt="WhatsApp QR code"></div>
-          <div class="timer" style="margin-top:12px">Refreshes automatically</div>
-        </div>
-        <ul class="steps">
-          <li>Open WhatsApp → Settings → Linked devices</li>
-          <li>Tap Link a device and scan this QR</li>
-        </ul>
-      </div>
-    </div>
-
-    <div id="doneUI" class="done" hidden>
-      <div class="big">🎉</div>
-      <h2>Device linked!</h2>
-      <p id="doneText">Your bot is online. Send <b>.menu</b> to your own chat to see every command.</p>
-    </div>
-
-    <div class="foot">© 2026 MR HESHAN MD TECH WEB</div>
-  </section>
-</main>
-<div id="toast" role="status"></div>
-
-<script>
-const $=id=>document.getElementById(id);
-const toast=(m,err)=>{const t=$('toast');t.textContent=m;t.className='show'+(err?' err':'');clearTimeout(toast.t);toast.t=setTimeout(()=>t.className='',3600)};
-
-/* lights */
-(()=>{const l=document.querySelector('.lights');const n=Math.ceil(innerWidth/38);for(let i=0;i<n;i++)l.appendChild(document.createElement('i'))})();
-
-/* snow */
-(()=>{
-  if(matchMedia('(prefers-reduced-motion:reduce)').matches)return;
-  const c=$('snow'),x=c.getContext('2d');let w,h;
-  const size=()=>{w=c.width=innerWidth;h=c.height=innerHeight};size();addEventListener('resize',size);
-  const f=Array.from({length:innerWidth<600?45:90},()=>({x:Math.random()*w,y:Math.random()*h,r:Math.random()*2.8+.8,v:Math.random()+.4,a:Math.random()*.6+.25,s:Math.random()*6}));
-  (function draw(){x.clearRect(0,0,w,h);for(const p of f){p.s+=.015;p.y+=p.v;p.x+=Math.sin(p.s)*.4;if(p.y>h){p.y=-5;p.x=Math.random()*w}x.beginPath();x.arc(p.x,p.y,p.r,0,6.283);x.fillStyle=`rgba(255,255,255,${p.a})`;x.fill()}requestAnimationFrame(draw)})();
-})();
-
-/* tabs */
-function mode(m){
-  const pair=m==='pair';
-  $('tabPair').setAttribute('aria-selected',pair);$('tabQr').setAttribute('aria-selected',!pair);
-  $('panePair').hidden=!pair;$('paneQr').hidden=pair;
-  if(pair)stopQr();
-}
-$('tabPair').onclick=()=>mode('pair');$('tabQr').onclick=()=>mode('qr');
-
-/* state */
-let linked=false,pending=false,qrTimer=null,cdTimer=null;
-
-/* status */
-async function status(){
-  try{
-    const d=await (await fetch('/status',{cache:'no-store'})).json();
-    if(d.commands)$('sCmd').textContent=d.commands;
-    if(d.uptime)$('sUp').textContent=d.uptime.split(' ').slice(0,2).join(' ');
-    const dot=$('dot');
-    if(d.connected){
-      dot.className='dot on';$('stText').textContent='Online • linked as +'+(d.user||'');
-      if(!linked)showDone(d.user);
-    }else{
-      dot.className='dot';$('stText').textContent=d.pairing?'Waiting for you to link...':'Ready to link a device';
+// ---------- commands loader ----------
+function loadCommands() {
+    commands.clear();
+    const dir = path.join(__dirname, 'commands');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.js'));
+    let count = 0;
+    for (const file of files) {
+        try {
+            const p = path.join(dir, file);
+            delete require.cache[require.resolve(p)];
+            const mod = require(p);
+            const list = Array.isArray(mod) ? mod : [mod];
+            for (const cmd of list) {
+                if (cmd?.name && typeof cmd.execute === 'function') {
+                    cmd.category = cmd.category || path.basename(file, '.js');
+                    commands.set(cmd.name.toLowerCase(), cmd);
+                    (cmd.aliases || []).forEach(a => commands.set(a.toLowerCase(), cmd));
+                    count++;
+                }
+            }
+        } catch (err) {
+            console.error(`❌ Error loading command ${file}:`, err.message);
+        }
     }
-  }catch(e){$('dot').className='dot off';$('stText').textContent='Server unreachable. Retrying...'}
+    console.log(`⚡ [HESHAN OFC] Loaded ${count} commands.`);
+    return count;
 }
-function showDone(u){
-  linked=true;stopQr();clearInterval(cdTimer);
-  $('linkUI').hidden=true;$('doneUI').hidden=false;
-  if(u)$('doneText').innerHTML='Linked as <b>+'+u+'</b>. Send <b>.menu</b> to your own chat to see every command.';
-}
-setInterval(status,2500);status();
 
-/* pair code */
-$('pairBtn').onclick=async()=>{
-  const num=$('phone').value.replace(/\D/g,'');
-  if(num.length<10){toast('Enter your full number with country code, e.g. 94719845166',true);$('phone').focus();return}
-  const b=$('pairBtn');b.disabled=true;b.textContent='Generating code...';
-  try{
-    const r=await fetch('/pair?number='+num);const d=await r.json();
-    if(!d.code)throw new Error(d.error||'Could not get a code');
-    const raw=d.code.replace(/-/g,'');
-    $('code').innerHTML=[...raw].map((ch,i)=>(i===4?'<span class="sep">-</span>':'')+'<span>'+ch+'</span>').join('');
-    $('codeBox').hidden=false;pending=true;
-    let left=60;$('cd').textContent=left;clearInterval(cdTimer);
-    cdTimer=setInterval(()=>{left--;$('cd').textContent=Math.max(left,0);if(left<=0){clearInterval(cdTimer);toast('Code expired. Generate a new one.',true)}},1000);
-    $('copyBtn').dataset.code=raw;
-  }catch(e){toast(e.message,true)}
-  finally{b.disabled=false;b.textContent='Get pairing code'}
-};
-$('phone').addEventListener('keydown',e=>{if(e.key==='Enter')$('pairBtn').click()});
-$('copyBtn').onclick=async()=>{
-  const c=$('copyBtn').dataset.code||'';
-  try{await navigator.clipboard.writeText(c);toast('Code copied')}
-  catch{const t=document.createElement('textarea');t.value=c;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();toast('Code copied')}
+const isPaired = (state) => !!state?.creds?.me;
+
+// ---------- socket ----------
+async function startBot(cleanStart = false) {
+    if (starting) return starting;
+    starting = (async () => {
+        clearTimeout(reconnectTimer);
+        clearInterval(presenceTimer);
+        if (sock) {
+            try { sock.ev.removeAllListeners(); sock.ws.close(); } catch (e) {}
+            sock = null;
+        }
+        isConnected = false;
+        latestQR = null;
+
+        if (cleanStart) {
+            await AuthModel.deleteMany({});
+            pairingMode = true;
+            console.log('🧹 [HESHAN OFC] Cleared old session for fresh pairing.');
+        }
+
+        const { state, saveCreds, clearAllAuth } = await useMongoDBAuthState();
+        let version;
+        try { ({ version } = await fetchLatestBaileysVersion()); } catch (e) { version = undefined; }
+        const logger = pino({ level: 'silent' });
+        const myGen = ++generation;
+
+        const s = makeWASocket({
+            ...(version ? { version } : {}),
+            logger,
+            printQRInTerminal: false,
+            browser: Browsers.macOS('Chrome'),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger)
+            },
+            markOnlineOnConnect: true,
+            generateHighQualityLinkPreview: true,
+            syncFullHistory: false,
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000,
+            getMessage: async () => undefined
+        });
+        sock = s;
+
+        s.ev.on('creds.update', async () => {
+            try { await saveCreds(); } catch (e) { console.error('saveCreds error:', e.message); }
+        });
+
+        s.ev.on('connection.update', async (update) => {
+            if (myGen !== generation) return;
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                latestQR = qr;
+                bus.emit('qr', qr);
+            }
+            if (connection === 'connecting') bus.emit('connecting');
+
+            if (connection === 'open') {
+                isConnected = true;
+                pairingMode = false;
+                latestQR = null;
+                const settings = await getSettings(true);
+                console.log(`🚀 [${settings.botName}] Connected & Online as ${jidNum(s.user.id)}`);
+                bus.emit('open');
+
+                const selfJid = jidNum(s.user.id) + '@s.whatsapp.net';
+                s.sendMessage(selfJid, {
+                    text: `🎄 *${settings.botName} CONNECTED!* 🎅\n\n` +
+                        `• *Prefix:* ${settings.prefix}\n` +
+                        `• *Mode:* ${settings.publicMode ? 'Public' : 'Private'}\n` +
+                        `• *Commands:* ${new Set(commands.values()).size}\n` +
+                        `• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n` +
+                        `• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n` +
+                        `• *Database:* MongoDB Active ✅\n\n` +
+                        `Type *${settings.prefix}menu* to see all commands.`
+                }).catch(() => {});
+
+                presenceTimer = setInterval(async () => {
+                    try {
+                        const st = await getSettings();
+                        if (st.alwaysOnline) await s.sendPresenceUpdate('available');
+                    } catch (e) {}
+                }, 30000);
+            }
+
+            if (connection === 'close') {
+                isConnected = false;
+                clearInterval(presenceTimer);
+                const code = lastDisconnect?.error?.output?.statusCode;
+                console.log(`⚠️ Connection closed (Code: ${code})`);
+
+                if (code === DisconnectReason.loggedOut) {
+                    await clearAllAuth();
+                    sock = null;
+                    pairingMode = false;
+                    console.log('🗑️ Logged out from phone. Session cleared, waiting for new pairing.');
+                    return;
+                }
+
+                // Reconnect when: device already linked (also 515 right after pairing), or pairing is still pending
+                if (isPaired(state)) {
+                    const wait = code === DisconnectReason.restartRequired ? 500 : 3000;
+                    reconnectTimer = setTimeout(() => startBot(false).catch(e => console.error('Reconnect error:', e.message)), wait);
+                } else {
+                    sock = null;
+                    latestQR = null;
+                    console.log('⏳ Pairing session ended without linking. Request a new code from the web portal.');
+                }
+            }
+        });
+
+        // ---------- messages ----------
+        s.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (type !== 'notify') return;
+            for (const msg of messages) {
+                try { await handleMessage(s, msg); } catch (e) { console.error('handleMessage error:', e.message); }
+            }
+        });
+
+        // ---------- group events (welcome / goodbye) ----------
+        s.ev.on('group-participants.update', async (ev) => {
+            try {
+                const g = await getGroup(ev.id);
+                if (!g.welcome && !g.goodbye) return;
+                const meta = await s.groupMetadata(ev.id);
+                for (const p of ev.participants) {
+                    const jid = typeof p === 'string' ? p : p.id;
+                    const num = jidNum(jid);
+                    if (ev.action === 'add' && g.welcome) {
+                        let pp;
+                        try { pp = await s.profilePictureUrl(jid, 'image'); } catch { pp = null; }
+                        const text = `👋 *Welcome* @${num}\n\nTo *${meta.subject}* 🎉\nMembers: *${meta.participants.length}*\n\n${meta.desc ? '📜 *Description:*\n' + meta.desc : ''}`;
+                        if (pp) await s.sendMessage(ev.id, { image: { url: pp }, caption: text, mentions: [jid] });
+                        else await s.sendMessage(ev.id, { text, mentions: [jid] });
+                    } else if (ev.action === 'remove' && g.goodbye) {
+                        await s.sendMessage(ev.id, { text: `👋 Goodbye @${num}, we will miss you!`, mentions: [jid] });
+                    }
+                }
+            } catch (e) {}
+        });
+
+        // ---------- anti call ----------
+        s.ev.on('call', async (calls) => {
+            try {
+                const st = await getSettings();
+                if (!st.antiCall) return;
+                for (const c of calls) {
+                    if (c.status === 'offer') {
+                        await s.rejectCall(c.id, c.from);
+                        await s.sendMessage(c.from, { text: `📵 *${st.botName}* does not accept calls. Please send a message instead.` });
+                    }
+                }
+            } catch (e) {}
+        });
+
+        return s;
+    })();
+
+    try {
+        return await starting;
+    } finally {
+        starting = null;
+    }
+}
+
+// ---------- message handler ----------
+async function handleMessage(s, msg) {
+    if (!msg?.message) return;
+    const settings = await getSettings();
+    const remoteJid = msg.key.remoteJid;
+    if (!remoteJid) return;
+
+    // 1. STATUS: auto seen + auto react
+    if (remoteJid === 'status@broadcast') {
+        if (msg.key.fromMe) return;
+        try {
+            if (settings.autoStatusSeen) await s.readMessages([msg.key]);
+            if (settings.autoStatusReact && msg.key.participant) {
+                const self = jidNum(s.user.id) + '@s.whatsapp.net';
+                await s.sendMessage(
+                    'status@broadcast',
+                    { react: { text: settings.statusReactEmoji || '❤️', key: msg.key } },
+                    { statusJidList: [msg.key.participant, self] }
+                );
+            }
+        } catch (err) {}
+        return;
+    }
+
+    const message = unwrap(msg.message);
+
+    // anti-delete cache + revoke detection
+    if (message.protocolMessage?.type === 0 && settings.antiDelete) {
+        const orig = msgStore.get(message.protocolMessage.key?.id);
+        if (orig) {
+            const owner = jidNum(s.user.id) + '@s.whatsapp.net';
+            const who = jidNum(orig.key.participant || orig.key.remoteJid);
+            await s.sendMessage(owner, { text: `🗑️ *Deleted message detected*\nFrom: @${who}\nChat: ${orig.key.remoteJid}`, mentions: [(orig.key.participant || orig.key.remoteJid)] });
+            await s.sendMessage(owner, { forward: orig }).catch(() => {});
+        }
+        return;
+    }
+    if (!msg.key.fromMe) {
+        msgStore.set(msg.key.id, msg);
+        if (msgStore.size > MSG_STORE_MAX) msgStore.delete(msgStore.keys().next().value);
+    }
+
+    const isGroup = remoteJid.endsWith('@g.us');
+    const body =
+        message.conversation ||
+        message.extendedTextMessage?.text ||
+        message.imageMessage?.caption ||
+        message.videoMessage?.caption ||
+        message.buttonsResponseMessage?.selectedButtonId ||
+        message.listResponseMessage?.singleSelectReply?.selectedRowId ||
+        '';
+
+    const selfNum = jidNum(s.user.id);
+    const sender = msg.key.fromMe
+        ? selfNum + '@s.whatsapp.net'
+        : (msg.key.participant || remoteJid);
+    const senderNumber = jidNum(sender);
+    const owners = String(settings.ownerNumber || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (process.env.OWNER_NUMBER) owners.push(...process.env.OWNER_NUMBER.split(',').map(x => x.trim()));
+    const isOwner = msg.key.fromMe || owners.includes(senderNumber);
+
+    if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
+
+    // group info
+    let groupMetadata = null, isAdmin = false, isBotAdmin = false, groupDb = null;
+    if (isGroup) {
+        try { groupMetadata = await s.groupMetadata(remoteJid); } catch (e) {}
+        if (groupMetadata) {
+            const admins = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.phoneNumber || p.jid || p.id));
+            const adminsRaw = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.id));
+            isAdmin = admins.includes(senderNumber) || adminsRaw.includes(senderNumber);
+            isBotAdmin = admins.includes(selfNum) || adminsRaw.includes(selfNum);
+        }
+        groupDb = await getGroup(remoteJid);
+
+        // anti-link / anti-badword (skip owners + admins + bot itself)
+        if (!msg.key.fromMe && !isOwner && !isAdmin && isBotAdmin) {
+            if (groupDb.antilink && /(chat\.whatsapp\.com\/[A-Za-z0-9]+)/i.test(body)) {
+                await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
+                await s.sendMessage(remoteJid, { text: `🚫 @${senderNumber} group links are not allowed!`, mentions: [sender] });
+                return;
+            }
+            if (groupDb.antibadword && BAD_WORDS.some(w => new RegExp(`\\b${w}\\b`, 'i').test(body))) {
+                await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
+                await s.sendMessage(remoteJid, { text: `⚠️ @${senderNumber} watch your language!`, mentions: [sender] });
+                return;
+            }
+        }
+        if (groupDb.muted && !isAdmin && !isOwner) return;
+    }
+
+    // auto react to every message
+    if (settings.autoReact && !msg.key.fromMe && body) {
+        const emojis = ['❤️', '🔥', '😂', '👍', '🎄', '✨', '😍'];
+        s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
+    }
+
+    // 2. COMMANDS
+    if (!body.startsWith(settings.prefix)) return;
+    if (!settings.publicMode && !isOwner) return;
+
+    const args = body.slice(settings.prefix.length).trim().split(/\s+/);
+    const cmdName = (args.shift() || '').toLowerCase();
+    const command = commands.get(cmdName);
+    if (!command) return;
+
+    const reply = (text, extra = {}) => s.sendMessage(remoteJid, { text, ...extra }, { quoted: msg });
+
+    if (command.ownerOnly && !isOwner) return reply('❌ This command is restricted to the Bot Owner.');
+    if (command.groupOnly && !isGroup) return reply('❌ This command can only be used in groups.');
+    if (command.adminOnly && !(isAdmin || isOwner)) return reply('❌ Only group admins can use this command.');
+    if (command.botAdmin && !isBotAdmin) return reply('❌ Make the bot a group admin first.');
+
+    if (settings.autoTyping) s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+    else if (settings.autoRecording) s.sendPresenceUpdate('recording', remoteJid).catch(() => {});
+
+    try {
+        await command.execute({
+            sock: s, msg, args, text: args.join(' '),
+            from: remoteJid, sender, senderNumber, isOwner, isGroup,
+            isAdmin, isBotAdmin, groupMetadata, groupDb,
+            quoted: getQuoted(msg), mentioned: getMentioned(msg),
+            settings, updateSetting, commands, reply,
+            react: (emoji) => s.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } }).catch(() => {}),
+            reloadCommands: loadCommands
+        });
+    } catch (err) {
+        console.error(`❌ Command Error [${cmdName}]:`, err);
+        await reply(`⚠️ Error: ${err.message}`).catch(() => {});
+    }
+}
+
+// ---------- helpers for web endpoints ----------
+const waitFor = (event, ms) => new Promise((resolve) => {
+    const t = setTimeout(() => { bus.off(event, h); resolve(false); }, ms);
+    const h = () => { clearTimeout(t); resolve(true); };
+    bus.once(event, h);
+});
+
+const guard = (req, res, next) => {
+    if (!ADMIN_KEY) return res.status(403).json({ error: 'Set ADMIN_KEY env variable to enable this endpoint.' });
+    if (req.query.key !== ADMIN_KEY) return res.status(401).json({ error: 'Invalid key.' });
+    next();
 };
 
-/* qr */
-async function loadQr(manual){
-  const b=$('qrBtn');if(manual){b.disabled=true;b.textContent='Loading QR...'}
-  try{
-    const d=await (await fetch('/qr',{cache:'no-store'})).json();
-    if(!d.qr)throw new Error(d.error||'QR not ready');
-    $('qrImg').src=d.qr;$('qrBox').hidden=false;
-    if(!qrTimer)qrTimer=setInterval(()=>loadQr(false),15000);
-  }catch(e){if(manual)toast(e.message,true)}
-  finally{b.disabled=false;b.textContent='Refresh QR code'}
-}
-function stopQr(){clearInterval(qrTimer);qrTimer=null}
-$('qrBtn').onclick=()=>loadQr(true);
-</script>
-</body>
-</html>
+// ==========================================
+// WEB PAIRING & QR ENDPOINTS
+// ==========================================
+app.get('/health', (req, res) => res.send('OK'));
+
+app.get('/status', (req, res) => {
+    res.json({
+        connected: isConnected,
+        user: isConnected && sock?.user ? jidNum(sock.user.id) : null,
+        uptime: runtime(),
+        commands: new Set(commands.values()).size,
+        pairing: pairingMode
+    });
+});
+
+app.get('/pair', async (req, res) => {
+    let number = String(req.query.number || '').replace(/[^0-9]/g, '');
+    if (number.startsWith('0')) number = '94' + number.slice(1);
+
+    if (!number || number.length < 10 || number.length > 15) {
+        return res.status(400).json({ error: 'Enter full number with country code (e.g. 94719845166)' });
+    }
+    if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
+
+    try {
+        await startBot(true);
+        // wait until the WhatsApp handshake is done (QR event fires), then request the code
+        const ready = latestQR ? true : await waitFor('qr', 20000);
+        if (!ready || !sock) throw new Error('Socket not ready');
+        await delay(800);
+
+        const code = await sock.requestPairingCode(number);
+        const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
+        res.json({ code: formatted });
+    } catch (err) {
+        console.error('Pairing Error:', err.message);
+        res.status(500).json({ error: 'Failed to generate pairing code. Please try again in a few seconds.' });
+    }
+});
+
+app.get('/qr', async (req, res) => {
+    if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
+    try {
+        if (!sock) await startBot(true);
+        if (!latestQR) await waitFor('qr', 20000);
+        if (!latestQR) return res.status(404).json({ error: 'QR is still generating, click again in a few seconds.' });
+        const qr = await QRCode.toDataURL(latestQR, { margin: 1, width: 360 });
+        res.json({ qr });
+    } catch (err) {
+        console.error('QR Error:', err.message);
+        res.status(500).json({ error: 'Failed to generate QR code.' });
+    }
+});
+
+app.get('/logout', guard, async (req, res) => {
+    try {
+        if (sock) await sock.logout().catch(() => {});
+        await AuthModel.deleteMany({});
+        isConnected = false;
+        res.json({ ok: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Boot server & auto-connect if a session already exists in MongoDB
+app.listen(PORT, async () => {
+    console.log(`🌐 [HESHAN OFC] Web Server running on port ${PORT}`);
+    await connectDB();
+    loadCommands();
+
+    const existing = await AuthModel.findOne({ key: 'creds' });
+    if (existing) {
+        console.log('🔄 [HESHAN OFC] Existing session found in MongoDB. Connecting...');
+        await startBot(false).catch(e => console.error('Start error:', e.message));
+    } else {
+        console.log('⏳ [HESHAN OFC] Ready for pairing via Web Portal.');
+    }
+});
