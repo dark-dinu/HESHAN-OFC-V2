@@ -399,6 +399,19 @@ const closeHint = () => {
     return `Connection closed (code ${lastClose.code}).`;
 };
 
+// Linking another number while a session is live replaces the current one.
+const relinkGate = (req) => {
+    if (!isConnected) return null;
+    if (req.query.replace !== '1') return { status: 409, error: 'A device is already linked. Choose "Link another number" to replace it.' };
+    if (ADMIN_KEY && req.query.key !== ADMIN_KEY) return { status: 401, error: 'Invalid access key.' };
+    return null;
+};
+
+const detachCurrent = async () => {
+    try { if (sock) await sock.logout(); } catch (e) {}
+    await delay(1500);
+};
+
 const guard = (req, res, next) => {
     if (!ADMIN_KEY) return res.status(403).json({ error: 'Set ADMIN_KEY env variable to enable this endpoint.' });
     if (req.query.key !== ADMIN_KEY) return res.status(401).json({ error: 'Invalid key.' });
@@ -416,7 +429,8 @@ app.get('/status', (req, res) => {
         user: isConnected && sock?.user ? jidNum(sock.user.id) : null,
         uptime: runtime(),
         commands: new Set(commands.values()).size,
-        pairing: pairingMode
+        pairing: pairingMode,
+        protected: !!ADMIN_KEY
     });
 });
 
@@ -427,9 +441,11 @@ app.get('/pair', async (req, res) => {
     if (!number || number.length < 10 || number.length > 15) {
         return res.status(400).json({ error: 'Enter full number with country code (e.g. 94719845166)' });
     }
-    if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
+    const gate = relinkGate(req);
+    if (gate) return res.status(gate.status).json({ error: gate.error });
 
     try {
+        if (isConnected) await detachCurrent();
         await startBot(true);
         // wait until the WhatsApp handshake is done (QR event fires), then request the code
         const ready = latestQR ? true : await waitFor('qr', 25000);
@@ -448,9 +464,12 @@ app.get('/pair', async (req, res) => {
 });
 
 app.get('/qr', async (req, res) => {
-    if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
+    const gate = relinkGate(req);
+    if (gate) return res.status(gate.status).json({ error: gate.error });
     try {
-        if (!sock) await startBot(true);
+        const wasConnected = isConnected;
+        if (wasConnected) await detachCurrent();
+        if (!sock || wasConnected) await startBot(true);
         if (!latestQR) await waitFor('qr', 25000);
         if (!latestQR) return res.status(404).json({ error: lastClose ? closeHint() : 'QR is still generating, click again in a few seconds.' });
         const qr = await QRCode.toDataURL(latestQR, { margin: 1, width: 360 });
