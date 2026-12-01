@@ -2,12 +2,12 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
+const QRCode = require('qrcode');
 const {
     default: makeWASocket,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    makeCacheableSignalKeyStore,
-    Browsers
+    makeCacheableSignalKeyStore
 } = require('@whiskeysockets/baileys');
 
 const { connectDB, getSettings, updateSetting } = require('./lib/database');
@@ -21,6 +21,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 let sock = null;
 let isConnected = false;
+let latestQR = null;
 const commands = new Map();
 
 // Dynamically load all commands from /commands folder
@@ -60,30 +61,38 @@ async function startBot() {
         version,
         logger,
         printQRInTerminal: false,
-        browser: Browsers.ubuntu('Chrome'),
+        // 100% Authentic Chrome Browser Signature for Pairing Code
+        browser: ['Windows', 'Chrome', '131.0.6778.86'],
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, logger)
         },
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: true,
-        syncFullHistory: false
+        syncFullHistory: false,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 0,
+        keepAliveIntervalMs: 10000
     });
 
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect } = update;
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+            latestQR = qr;
+        }
 
         if (connection === 'open') {
             isConnected = true;
+            latestQR = null;
             const settings = await getSettings();
             console.log(`🚀 [${settings.botName}] Connected & Online as ${sock.user.id.split(':')[0]}`);
-            
-            // Send startup notification to bot's own number
+
             const selfJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
             await sock.sendMessage(selfJid, {
-                text: `*${settings.botName} IS ONLINE!* 🚀\n\n• *Prefix:* ${settings.prefix}\n• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n• *Database:* MongoDB Connected ✅`
+                text: `🎄 *${settings.botName} IS ONLINE!* 🎅\n\n• *Browser:* Google Chrome (Windows)\n• *Prefix:* ${settings.prefix}\n• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n• *Database:* MongoDB Connected ✅`
             }).catch(() => {});
         }
 
@@ -94,8 +103,9 @@ async function startBot() {
 
             console.log(`⚠️ Connection closed (Code: ${statusCode}). Reconnecting: ${shouldReconnect}`);
 
-            if (statusCode === DisconnectReason.loggedOut) {
-                console.log('🗑️ Session logged out. Clearing MongoDB auth state...');
+            // Clear broken/logged-out auth states so next pairing works cleanly
+            if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 405) {
+                console.log('🗑️ Clearing stale MongoDB auth state...');
                 await clearAllAuth();
             }
             setTimeout(startBot, 3000);
@@ -111,9 +121,7 @@ async function startBot() {
         const settings = await getSettings();
         const remoteJid = msg.key.remoteJid;
 
-        // ==========================================
         // 1. AUTO STATUS SEEN & AUTO STATUS REACT
-        // ==========================================
         if (remoteJid === 'status@broadcast') {
             if (msg.key.fromMe) return;
             try {
@@ -132,15 +140,11 @@ async function startBot() {
                         { statusJidList: [msg.key.participant] }
                     );
                 }
-            } catch (err) {
-                // Ignore status reaction errors on restricted statuses
-            }
+            } catch (err) {}
             return;
         }
 
-        // ==========================================
         // 2. DYNAMIC COMMAND EXECUTION
-        // ==========================================
         const body =
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text ||
@@ -157,7 +161,6 @@ async function startBot() {
         const senderNumber = sender.split('@')[0];
         const isOwner = msg.key.fromMe || senderNumber === settings.ownerNumber;
 
-        // Check Public vs Private mode
         if (!settings.publicMode && !isOwner) return;
 
         const args = body.slice(settings.prefix.length).trim().split(/\s+/);
@@ -191,7 +194,7 @@ async function startBot() {
 }
 
 // ==========================================
-// EXPRESS WEB PAIRING & HEALTH ENDPOINTS
+// EXPRESS WEB PAIRING & QR ENDPOINTS
 // ==========================================
 app.get('/status', (req, res) => {
     res.json({
@@ -201,24 +204,45 @@ app.get('/status', (req, res) => {
 });
 
 app.get('/pair', async (req, res) => {
-    const number = (req.query.number || '').replace(/[^0-9]/g, '');
-    if (!number) {
-        return res.status(400).json({ error: 'Phone number is required.' });
+    let number = (req.query.number || '').replace(/[^0-9]/g, '');
+    if (number.startsWith('0')) {
+        number = '94' + number.slice(1);
+    }
+
+    if (!number || number.length < 11) {
+        return res.status(400).json({ error: 'Enter full number with country code (e.g. 94719845166)' });
     }
     if (!sock) {
-        return res.status(503).json({ error: 'Bot socket is initializing. Wait 5 seconds and try again.' });
+        return res.status(503).json({ error: 'Bot is starting up. Please wait 5 seconds.' });
     }
     if (isConnected) {
         return res.status(400).json({ error: 'Bot is already linked and connected!' });
     }
 
     try {
+        // Small delay ensures socket handshake is ready before requesting code
+        await new Promise(resolve => setTimeout(resolve, 1500));
         const code = await sock.requestPairingCode(number);
         const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
         res.json({ code: formattedCode });
     } catch (err) {
         console.error('Pairing Error:', err);
-        res.status(500).json({ error: 'Failed to request pairing code. Restart server or try again.' });
+        res.status(500).json({ error: 'Failed to generate pairing code. Refresh page and try again.' });
+    }
+});
+
+app.get('/qr', async (req, res) => {
+    if (isConnected) {
+        return res.status(400).json({ error: 'Bot is already linked and connected!' });
+    }
+    if (!latestQR) {
+        return res.status(404).json({ error: 'QR Code is generating. Wait 3 seconds and try again.' });
+    }
+    try {
+        const qrImage = await QRCode.toDataURL(latestQR);
+        res.json({ qr: qrImage });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to render QR code.' });
     }
 });
 
