@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const { EventEmitter } = require('events');
 const {
     default: makeWASocket,
     DisconnectReason,
@@ -12,266 +13,452 @@ const {
     delay
 } = require('@whiskeysockets/baileys');
 
-const { connectDB, getSettings, updateSetting, AuthModel } = require('./lib/database');
+const { connectDB, getSettings, updateSetting, getGroup, AuthModel } = require('./lib/database');
 const { useMongoDBAuthState } = require('./auth');
+const { jidNum, runtime, getQuoted, getMentioned, unwrap } = require('./lib/utils');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
+// ---------- runtime state ----------
 let sock = null;
+let generation = 0;           // identifies the current socket, stale sockets are ignored
 let isConnected = false;
 let latestQR = null;
+let starting = null;          // promise lock for startBot
+let pairingMode = false;      // true while a fresh link is in progress
+let reconnectTimer = null;
+let presenceTimer = null;
+const bus = new EventEmitter();
 const commands = new Map();
+const msgStore = new Map();   // small cache for anti-delete
+const MSG_STORE_MAX = 400;
+const BAD_WORDS = ['fuck', 'bitch', 'asshole', 'pakaya', 'huththa', 'ponnaya', 'hukanna', 'wesi', 'kariya'];
 
-// Load all commands dynamically from /commands folder
+process.on('unhandledRejection', (e) => console.error('⚠️ UnhandledRejection:', e?.message || e));
+process.on('uncaughtException', (e) => console.error('⚠️ UncaughtException:', e?.message || e));
+
+// ---------- commands loader ----------
 function loadCommands() {
     commands.clear();
-    const commandsDir = path.join(__dirname, 'commands');
-    if (!fs.existsSync(commandsDir)) fs.mkdirSync(commandsDir);
-
-    const files = fs.readdirSync(commandsDir).filter(file => file.endsWith('.js'));
+    const dir = path.join(__dirname, 'commands');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.js'));
+    let count = 0;
     for (const file of files) {
         try {
-            const filePath = path.join(commandsDir, file);
-            delete require.cache[require.resolve(filePath)];
-            const cmd = require(filePath);
-            if (cmd.name && typeof cmd.execute === 'function') {
-                commands.set(cmd.name.toLowerCase(), cmd);
-                if (Array.isArray(cmd.aliases)) {
-                    cmd.aliases.forEach(alias => commands.set(alias.toLowerCase(), cmd));
+            const p = path.join(dir, file);
+            delete require.cache[require.resolve(p)];
+            const mod = require(p);
+            const list = Array.isArray(mod) ? mod : [mod];
+            for (const cmd of list) {
+                if (cmd?.name && typeof cmd.execute === 'function') {
+                    cmd.category = cmd.category || path.basename(file, '.js');
+                    commands.set(cmd.name.toLowerCase(), cmd);
+                    (cmd.aliases || []).forEach(a => commands.set(a.toLowerCase(), cmd));
+                    count++;
                 }
             }
         } catch (err) {
-            console.error(`❌ Error loading command ${file}:`, err);
+            console.error(`❌ Error loading command ${file}:`, err.message);
         }
     }
-    console.log(`⚡ [HESHAN OFC] Loaded ${files.length} commands.`);
+    console.log(`⚡ [HESHAN OFC] Loaded ${count} commands.`);
+    return count;
 }
 
-// Start WhatsApp Socket (cleanStart = true wipes stale auth before pairing)
+const isPaired = (state) => !!state?.creds?.me;
+
+// ---------- socket ----------
 async function startBot(cleanStart = false) {
-    if (sock) {
+    if (starting) return starting;
+    starting = (async () => {
+        clearTimeout(reconnectTimer);
+        clearInterval(presenceTimer);
+        if (sock) {
+            try { sock.ev.removeAllListeners(); sock.ws.close(); } catch (e) {}
+            sock = null;
+        }
+        isConnected = false;
+        latestQR = null;
+
+        if (cleanStart) {
+            await AuthModel.deleteMany({});
+            pairingMode = true;
+            console.log('🧹 [HESHAN OFC] Cleared old session for fresh pairing.');
+        }
+
+        const { state, saveCreds, clearAllAuth } = await useMongoDBAuthState();
+        let version;
+        try { ({ version } = await fetchLatestBaileysVersion()); } catch (e) { version = undefined; }
+        const logger = pino({ level: 'silent' });
+        const myGen = ++generation;
+
+        const s = makeWASocket({
+            ...(version ? { version } : {}),
+            logger,
+            printQRInTerminal: false,
+            browser: Browsers.macOS('Chrome'),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger)
+            },
+            markOnlineOnConnect: true,
+            generateHighQualityLinkPreview: true,
+            syncFullHistory: false,
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000,
+            getMessage: async () => undefined
+        });
+        sock = s;
+
+        s.ev.on('creds.update', async () => {
+            try { await saveCreds(); } catch (e) { console.error('saveCreds error:', e.message); }
+        });
+
+        s.ev.on('connection.update', async (update) => {
+            if (myGen !== generation) return;
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                latestQR = qr;
+                bus.emit('qr', qr);
+            }
+            if (connection === 'connecting') bus.emit('connecting');
+
+            if (connection === 'open') {
+                isConnected = true;
+                pairingMode = false;
+                latestQR = null;
+                const settings = await getSettings(true);
+                console.log(`🚀 [${settings.botName}] Connected & Online as ${jidNum(s.user.id)}`);
+                bus.emit('open');
+
+                const selfJid = jidNum(s.user.id) + '@s.whatsapp.net';
+                s.sendMessage(selfJid, {
+                    text: `🎄 *${settings.botName} CONNECTED!* 🎅\n\n` +
+                        `• *Prefix:* ${settings.prefix}\n` +
+                        `• *Mode:* ${settings.publicMode ? 'Public' : 'Private'}\n` +
+                        `• *Commands:* ${new Set(commands.values()).size}\n` +
+                        `• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n` +
+                        `• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n` +
+                        `• *Database:* MongoDB Active ✅\n\n` +
+                        `Type *${settings.prefix}menu* to see all commands.`
+                }).catch(() => {});
+
+                presenceTimer = setInterval(async () => {
+                    try {
+                        const st = await getSettings();
+                        if (st.alwaysOnline) await s.sendPresenceUpdate('available');
+                    } catch (e) {}
+                }, 30000);
+            }
+
+            if (connection === 'close') {
+                isConnected = false;
+                clearInterval(presenceTimer);
+                const code = lastDisconnect?.error?.output?.statusCode;
+                console.log(`⚠️ Connection closed (Code: ${code})`);
+
+                if (code === DisconnectReason.loggedOut) {
+                    await clearAllAuth();
+                    sock = null;
+                    pairingMode = false;
+                    console.log('🗑️ Logged out from phone. Session cleared, waiting for new pairing.');
+                    return;
+                }
+
+                // Reconnect when: device already linked (also 515 right after pairing), or pairing is still pending
+                if (isPaired(state)) {
+                    const wait = code === DisconnectReason.restartRequired ? 500 : 3000;
+                    reconnectTimer = setTimeout(() => startBot(false).catch(e => console.error('Reconnect error:', e.message)), wait);
+                } else {
+                    sock = null;
+                    latestQR = null;
+                    console.log('⏳ Pairing session ended without linking. Request a new code from the web portal.');
+                }
+            }
+        });
+
+        // ---------- messages ----------
+        s.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (type !== 'notify') return;
+            for (const msg of messages) {
+                try { await handleMessage(s, msg); } catch (e) { console.error('handleMessage error:', e.message); }
+            }
+        });
+
+        // ---------- group events (welcome / goodbye) ----------
+        s.ev.on('group-participants.update', async (ev) => {
+            try {
+                const g = await getGroup(ev.id);
+                if (!g.welcome && !g.goodbye) return;
+                const meta = await s.groupMetadata(ev.id);
+                for (const p of ev.participants) {
+                    const jid = typeof p === 'string' ? p : p.id;
+                    const num = jidNum(jid);
+                    if (ev.action === 'add' && g.welcome) {
+                        let pp;
+                        try { pp = await s.profilePictureUrl(jid, 'image'); } catch { pp = null; }
+                        const text = `👋 *Welcome* @${num}\n\nTo *${meta.subject}* 🎉\nMembers: *${meta.participants.length}*\n\n${meta.desc ? '📜 *Description:*\n' + meta.desc : ''}`;
+                        if (pp) await s.sendMessage(ev.id, { image: { url: pp }, caption: text, mentions: [jid] });
+                        else await s.sendMessage(ev.id, { text, mentions: [jid] });
+                    } else if (ev.action === 'remove' && g.goodbye) {
+                        await s.sendMessage(ev.id, { text: `👋 Goodbye @${num}, we will miss you!`, mentions: [jid] });
+                    }
+                }
+            } catch (e) {}
+        });
+
+        // ---------- anti call ----------
+        s.ev.on('call', async (calls) => {
+            try {
+                const st = await getSettings();
+                if (!st.antiCall) return;
+                for (const c of calls) {
+                    if (c.status === 'offer') {
+                        await s.rejectCall(c.id, c.from);
+                        await s.sendMessage(c.from, { text: `📵 *${st.botName}* does not accept calls. Please send a message instead.` });
+                    }
+                }
+            } catch (e) {}
+        });
+
+        return s;
+    })();
+
+    try {
+        return await starting;
+    } finally {
+        starting = null;
+    }
+}
+
+// ---------- message handler ----------
+async function handleMessage(s, msg) {
+    if (!msg?.message) return;
+    const settings = await getSettings();
+    const remoteJid = msg.key.remoteJid;
+    if (!remoteJid) return;
+
+    // 1. STATUS: auto seen + auto react
+    if (remoteJid === 'status@broadcast') {
+        if (msg.key.fromMe) return;
         try {
-            sock.ev.removeAllListeners();
-            sock.ws.close();
-        } catch (e) {}
-        sock = null;
+            if (settings.autoStatusSeen) await s.readMessages([msg.key]);
+            if (settings.autoStatusReact && msg.key.participant) {
+                const self = jidNum(s.user.id) + '@s.whatsapp.net';
+                await s.sendMessage(
+                    'status@broadcast',
+                    { react: { text: settings.statusReactEmoji || '❤️', key: msg.key } },
+                    { statusJidList: [msg.key.participant, self] }
+                );
+            }
+        } catch (err) {}
+        return;
     }
 
-    if (cleanStart) {
-        await AuthModel.deleteMany({});
-        console.log('🧹 [HESHAN OFC] Cleared old session for fresh pairing.');
+    const message = unwrap(msg.message);
+
+    // anti-delete cache + revoke detection
+    if (message.protocolMessage?.type === 0 && settings.antiDelete) {
+        const orig = msgStore.get(message.protocolMessage.key?.id);
+        if (orig) {
+            const owner = jidNum(s.user.id) + '@s.whatsapp.net';
+            const who = jidNum(orig.key.participant || orig.key.remoteJid);
+            await s.sendMessage(owner, { text: `🗑️ *Deleted message detected*\nFrom: @${who}\nChat: ${orig.key.remoteJid}`, mentions: [(orig.key.participant || orig.key.remoteJid)] });
+            await s.sendMessage(owner, { forward: orig }).catch(() => {});
+        }
+        return;
+    }
+    if (!msg.key.fromMe) {
+        msgStore.set(msg.key.id, msg);
+        if (msgStore.size > MSG_STORE_MAX) msgStore.delete(msgStore.keys().next().value);
     }
 
-    const { state, saveCreds, clearAllAuth } = await useMongoDBAuthState();
-    const { version } = await fetchLatestBaileysVersion();
-    const logger = pino({ level: 'silent' });
+    const isGroup = remoteJid.endsWith('@g.us');
+    const body =
+        message.conversation ||
+        message.extendedTextMessage?.text ||
+        message.imageMessage?.caption ||
+        message.videoMessage?.caption ||
+        message.buttonsResponseMessage?.selectedButtonId ||
+        message.listResponseMessage?.singleSelectReply?.selectedRowId ||
+        '';
 
-    sock = makeWASocket({
-        version,
-        logger,
-        printQRInTerminal: false,
-        browser: Browsers.macOS('Chrome'),
-        auth: {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, logger)
-        },
-        markOnlineOnConnect: true,
-        generateHighQualityLinkPreview: true,
-        syncFullHistory: false,
-        connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 0,
-        keepAliveIntervalMs: 10000
-    });
+    const selfNum = jidNum(s.user.id);
+    const sender = msg.key.fromMe
+        ? selfNum + '@s.whatsapp.net'
+        : (msg.key.participant || remoteJid);
+    const senderNumber = jidNum(sender);
+    const owners = String(settings.ownerNumber || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (process.env.OWNER_NUMBER) owners.push(...process.env.OWNER_NUMBER.split(',').map(x => x.trim()));
+    const isOwner = msg.key.fromMe || owners.includes(senderNumber);
 
-    sock.ev.on('creds.update', saveCreds);
+    if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
 
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr) {
-            latestQR = qr;
+    // group info
+    let groupMetadata = null, isAdmin = false, isBotAdmin = false, groupDb = null;
+    if (isGroup) {
+        try { groupMetadata = await s.groupMetadata(remoteJid); } catch (e) {}
+        if (groupMetadata) {
+            const admins = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.phoneNumber || p.jid || p.id));
+            const adminsRaw = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.id));
+            isAdmin = admins.includes(senderNumber) || adminsRaw.includes(senderNumber);
+            isBotAdmin = admins.includes(selfNum) || adminsRaw.includes(selfNum);
         }
+        groupDb = await getGroup(remoteJid);
 
-        if (connection === 'open') {
-            isConnected = true;
-            latestQR = null;
-            const settings = await getSettings();
-            console.log(`🚀 [${settings.botName}] Connected & Online as ${sock.user.id.split(':')[0]}`);
-
-            const selfJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-            await sock.sendMessage(selfJid, {
-                text: `🎄 *${settings.botName} CONNECTED!* 🎅\n\n• *Browser:* Google Chrome\n• *Prefix:* ${settings.prefix}\n• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n• *Database:* MongoDB Active ✅`
-            }).catch(() => {});
-        }
-
-        if (connection === 'close') {
-            isConnected = false;
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            console.log(`⚠️ Connection closed (Code: ${statusCode})`);
-
-            if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 405) {
-                await clearAllAuth();
-                console.log('🗑️ Logged out. Waiting for new pairing from web portal.');
-            } else if (state.creds?.registered) {
-                // Only auto-reconnect if device was already registered!
-                setTimeout(() => startBot(false), 3000);
+        // anti-link / anti-badword (skip owners + admins + bot itself)
+        if (!msg.key.fromMe && !isOwner && !isAdmin && isBotAdmin) {
+            if (groupDb.antilink && /(chat\.whatsapp\.com\/[A-Za-z0-9]+)/i.test(body)) {
+                await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
+                await s.sendMessage(remoteJid, { text: `🚫 @${senderNumber} group links are not allowed!`, mentions: [sender] });
+                return;
+            }
+            if (groupDb.antibadword && BAD_WORDS.some(w => new RegExp(`\\b${w}\\b`, 'i').test(body))) {
+                await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
+                await s.sendMessage(remoteJid, { text: `⚠️ @${senderNumber} watch your language!`, mentions: [sender] });
+                return;
             }
         }
-    });
+        if (groupDb.muted && !isAdmin && !isOwner) return;
+    }
 
-    // Message & Status Handler
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
-        const msg = messages[0];
-        if (!msg || !msg.message) return;
+    // auto react to every message
+    if (settings.autoReact && !msg.key.fromMe && body) {
+        const emojis = ['❤️', '🔥', '😂', '👍', '🎄', '✨', '😍'];
+        s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
+    }
 
-        const settings = await getSettings();
-        const remoteJid = msg.key.remoteJid;
+    // 2. COMMANDS
+    if (!body.startsWith(settings.prefix)) return;
+    if (!settings.publicMode && !isOwner) return;
 
-        // 1. AUTO STATUS SEEN & AUTO STATUS REACT
-        if (remoteJid === 'status@broadcast') {
-            if (msg.key.fromMe) return;
-            try {
-                if (settings.autoStatusSeen) {
-                    await sock.readMessages([msg.key]);
-                }
-                if (settings.autoStatusReact && msg.key.participant) {
-                    await sock.sendMessage(
-                        'status@broadcast',
-                        {
-                            react: {
-                                text: settings.statusReactEmoji || '❤️',
-                                key: msg.key
-                            }
-                        },
-                        { statusJidList: [msg.key.participant] }
-                    );
-                }
-            } catch (err) {}
-            return;
-        }
+    const args = body.slice(settings.prefix.length).trim().split(/\s+/);
+    const cmdName = (args.shift() || '').toLowerCase();
+    const command = commands.get(cmdName);
+    if (!command) return;
 
-        // 2. DYNAMIC COMMAND EXECUTION
-        const body =
-            msg.message.conversation ||
-            msg.message.extendedTextMessage?.text ||
-            msg.message.imageMessage?.caption ||
-            msg.message.videoMessage?.caption ||
-            '';
+    const reply = (text, extra = {}) => s.sendMessage(remoteJid, { text, ...extra }, { quoted: msg });
 
-        if (!body.startsWith(settings.prefix)) return;
+    if (command.ownerOnly && !isOwner) return reply('❌ This command is restricted to the Bot Owner.');
+    if (command.groupOnly && !isGroup) return reply('❌ This command can only be used in groups.');
+    if (command.adminOnly && !(isAdmin || isOwner)) return reply('❌ Only group admins can use this command.');
+    if (command.botAdmin && !isBotAdmin) return reply('❌ Make the bot a group admin first.');
 
-        const sender = msg.key.fromMe
-            ? sock.user.id.split(':')[0] + '@s.whatsapp.net'
-            : (msg.key.participant || remoteJid);
+    if (settings.autoTyping) s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+    else if (settings.autoRecording) s.sendPresenceUpdate('recording', remoteJid).catch(() => {});
 
-        const senderNumber = sender.split('@')[0];
-        const isOwner = msg.key.fromMe || senderNumber === settings.ownerNumber;
-
-        if (!settings.publicMode && !isOwner) return;
-
-        const args = body.slice(settings.prefix.length).trim().split(/\s+/);
-        const cmdName = args.shift().toLowerCase();
-
-        const command = commands.get(cmdName);
-        if (!command) return;
-
-        if (command.ownerOnly && !isOwner) {
-            return await sock.sendMessage(remoteJid, { text: '❌ This command is restricted to the Bot Owner.' }, { quoted: msg });
-        }
-
-        try {
-            await command.execute({
-                sock,
-                msg,
-                args,
-                text: args.join(' '),
-                sender,
-                isOwner,
-                settings,
-                updateSetting,
-                commands,
-                reloadCommands: loadCommands
-            });
-        } catch (err) {
-            console.error(`❌ Command Error [${cmdName}]:`, err);
-            await sock.sendMessage(remoteJid, { text: `⚠️ Error: ${err.message}` }, { quoted: msg });
-        }
-    });
-
-    return sock;
+    try {
+        await command.execute({
+            sock: s, msg, args, text: args.join(' '),
+            from: remoteJid, sender, senderNumber, isOwner, isGroup,
+            isAdmin, isBotAdmin, groupMetadata, groupDb,
+            quoted: getQuoted(msg), mentioned: getMentioned(msg),
+            settings, updateSetting, commands, reply,
+            react: (emoji) => s.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } }).catch(() => {}),
+            reloadCommands: loadCommands
+        });
+    } catch (err) {
+        console.error(`❌ Command Error [${cmdName}]:`, err);
+        await reply(`⚠️ Error: ${err.message}`).catch(() => {});
+    }
 }
+
+// ---------- helpers for web endpoints ----------
+const waitFor = (event, ms) => new Promise((resolve) => {
+    const t = setTimeout(() => { bus.off(event, h); resolve(false); }, ms);
+    const h = () => { clearTimeout(t); resolve(true); };
+    bus.once(event, h);
+});
+
+const guard = (req, res, next) => {
+    if (!ADMIN_KEY) return res.status(403).json({ error: 'Set ADMIN_KEY env variable to enable this endpoint.' });
+    if (req.query.key !== ADMIN_KEY) return res.status(401).json({ error: 'Invalid key.' });
+    next();
+};
 
 // ==========================================
 // WEB PAIRING & QR ENDPOINTS
 // ==========================================
+app.get('/health', (req, res) => res.send('OK'));
+
 app.get('/status', (req, res) => {
     res.json({
         connected: isConnected,
-        user: isConnected && sock?.user ? sock.user.id.split(':')[0] : null
+        user: isConnected && sock?.user ? jidNum(sock.user.id) : null,
+        uptime: runtime(),
+        commands: new Set(commands.values()).size,
+        pairing: pairingMode
     });
 });
 
 app.get('/pair', async (req, res) => {
-    let number = (req.query.number || '').replace(/[^0-9]/g, '');
-    if (number.startsWith('0')) {
-        number = '94' + number.slice(1);
-    }
+    let number = String(req.query.number || '').replace(/[^0-9]/g, '');
+    if (number.startsWith('0')) number = '94' + number.slice(1);
 
-    if (!number || number.length < 11) {
+    if (!number || number.length < 10 || number.length > 15) {
         return res.status(400).json({ error: 'Enter full number with country code (e.g. 94719845166)' });
     }
-    if (isConnected) {
-        return res.status(400).json({ error: 'Bot is already linked and connected!' });
-    }
+    if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
 
     try {
-        // Initialize a completely fresh socket right when user requests the code
         await startBot(true);
-        await delay(2500);
+        // wait until the WhatsApp handshake is done (QR event fires), then request the code
+        const ready = latestQR ? true : await waitFor('qr', 20000);
+        if (!ready || !sock) throw new Error('Socket not ready');
+        await delay(800);
 
         const code = await sock.requestPairingCode(number);
-        const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
-        res.json({ code: formattedCode });
+        const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
+        res.json({ code: formatted });
     } catch (err) {
-        console.error('Pairing Error:', err);
-        res.status(500).json({ error: 'Failed to generate pairing code. Please try again.' });
+        console.error('Pairing Error:', err.message);
+        res.status(500).json({ error: 'Failed to generate pairing code. Please try again in a few seconds.' });
     }
 });
 
 app.get('/qr', async (req, res) => {
-    if (isConnected) {
-        return res.status(400).json({ error: 'Bot is already linked and connected!' });
-    }
+    if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
     try {
-        if (!sock || !latestQR) {
-            await startBot(true);
-            await delay(3000);
-        }
-        if (!latestQR) {
-            return res.status(404).json({ error: 'QR generating, click again in 2 seconds.' });
-        }
-        const qrImage = await QRCode.toDataURL(latestQR);
-        res.json({ qr: qrImage });
+        if (!sock) await startBot(true);
+        if (!latestQR) await waitFor('qr', 20000);
+        if (!latestQR) return res.status(404).json({ error: 'QR is still generating, click again in a few seconds.' });
+        const qr = await QRCode.toDataURL(latestQR, { margin: 1, width: 360 });
+        res.json({ qr });
     } catch (err) {
+        console.error('QR Error:', err.message);
         res.status(500).json({ error: 'Failed to generate QR code.' });
     }
 });
 
-// Boot Server & Auto-Connect if already registered in MongoDB
+app.get('/logout', guard, async (req, res) => {
+    try {
+        if (sock) await sock.logout().catch(() => {});
+        await AuthModel.deleteMany({});
+        isConnected = false;
+        res.json({ ok: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Boot server & auto-connect if a session already exists in MongoDB
 app.listen(PORT, async () => {
     console.log(`🌐 [HESHAN OFC] Web Server running on port ${PORT}`);
     await connectDB();
     loadCommands();
 
-    const existingCreds = await AuthModel.findOne({ key: 'creds' });
-    if (existingCreds) {
+    const existing = await AuthModel.findOne({ key: 'creds' });
+    if (existing) {
         console.log('🔄 [HESHAN OFC] Existing session found in MongoDB. Connecting...');
-        await startBot(false);
+        await startBot(false).catch(e => console.error('Start error:', e.message));
     } else {
         console.log('⏳ [HESHAN OFC] Ready for pairing via Web Portal.');
     }
