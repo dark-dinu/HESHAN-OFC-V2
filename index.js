@@ -8,6 +8,7 @@ const {
     default: makeWASocket,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
     Browsers,
     delay
@@ -32,6 +33,7 @@ let latestQR = null;
 let starting = null;          // promise lock for startBot
 let pairingMode = false;      // true while a fresh link is in progress
 let reconnectTimer = null;
+let lastClose = null;         // { code, message } of the last closed socket
 let presenceTimer = null;
 const bus = new EventEmitter();
 const commands = new Map();
@@ -85,6 +87,7 @@ async function startBot(cleanStart = false) {
         }
         isConnected = false;
         latestQR = null;
+        lastClose = null;
 
         if (cleanStart) {
             await AuthModel.deleteMany({});
@@ -94,7 +97,13 @@ async function startBot(cleanStart = false) {
 
         const { state, saveCreds, clearAllAuth } = await useMongoDBAuthState();
         let version;
-        try { ({ version } = await fetchLatestBaileysVersion()); } catch (e) { version = undefined; }
+        try {
+            if (typeof fetchLatestWaWebVersion === 'function') ({ version } = await fetchLatestWaWebVersion({}));
+        } catch (e) { version = undefined; }
+        if (!version) {
+            try { ({ version } = await fetchLatestBaileysVersion()); } catch (e) { version = undefined; }
+        }
+        console.log('📦 [HESHAN OFC] WA version:', version ? version.join('.') : 'baileys default');
         const logger = pino({ level: 'silent' });
         const myGen = ++generation;
 
@@ -163,7 +172,9 @@ async function startBot(cleanStart = false) {
                 isConnected = false;
                 clearInterval(presenceTimer);
                 const code = lastDisconnect?.error?.output?.statusCode;
-                console.log(`⚠️ Connection closed (Code: ${code})`);
+                console.log(`⚠️ Connection closed (Code: ${code}) ${lastDisconnect?.error?.message || ''}`);
+                lastClose = { code, message: lastDisconnect?.error?.message || '' };
+                bus.emit('closed');
 
                 if (code === DisconnectReason.loggedOut) {
                     await clearAllAuth();
@@ -373,10 +384,20 @@ async function handleMessage(s, msg) {
 
 // ---------- helpers for web endpoints ----------
 const waitFor = (event, ms) => new Promise((resolve) => {
-    const t = setTimeout(() => { bus.off(event, h); resolve(false); }, ms);
-    const h = () => { clearTimeout(t); resolve(true); };
-    bus.once(event, h);
+    const done = (v) => { clearTimeout(t); bus.off(event, onEv); bus.off('closed', onClose); resolve(v); };
+    const onEv = () => done(true);
+    const onClose = () => done(false);
+    const t = setTimeout(() => done(false), ms);
+    bus.once(event, onEv);
+    bus.once('closed', onClose);
 });
+
+const closeHint = () => {
+    if (!lastClose) return 'WhatsApp did not respond in time.';
+    if (lastClose.code === 405) return 'WhatsApp rejected the connection (405). Update @whiskeysockets/baileys and redeploy.';
+    if (lastClose.code === 428) return 'Connection closed by WhatsApp (428). Try again.';
+    return `Connection closed (code ${lastClose.code}).`;
+};
 
 const guard = (req, res, next) => {
     if (!ADMIN_KEY) return res.status(403).json({ error: 'Set ADMIN_KEY env variable to enable this endpoint.' });
@@ -411,8 +432,10 @@ app.get('/pair', async (req, res) => {
     try {
         await startBot(true);
         // wait until the WhatsApp handshake is done (QR event fires), then request the code
-        const ready = latestQR ? true : await waitFor('qr', 20000);
-        if (!ready || !sock) throw new Error('Socket not ready');
+        const ready = latestQR ? true : await waitFor('qr', 25000);
+        if (!ready || !sock) {
+            return res.status(502).json({ error: closeHint() });
+        }
         await delay(800);
 
         const code = await sock.requestPairingCode(number);
@@ -420,7 +443,7 @@ app.get('/pair', async (req, res) => {
         res.json({ code: formatted });
     } catch (err) {
         console.error('Pairing Error:', err.message);
-        res.status(500).json({ error: 'Failed to generate pairing code. Please try again in a few seconds.' });
+        res.status(500).json({ error: 'Failed to generate pairing code: ' + (err.message || 'unknown error') });
     }
 });
 
@@ -428,8 +451,8 @@ app.get('/qr', async (req, res) => {
     if (isConnected) return res.status(400).json({ error: 'Bot is already linked and connected!' });
     try {
         if (!sock) await startBot(true);
-        if (!latestQR) await waitFor('qr', 20000);
-        if (!latestQR) return res.status(404).json({ error: 'QR is still generating, click again in a few seconds.' });
+        if (!latestQR) await waitFor('qr', 25000);
+        if (!latestQR) return res.status(404).json({ error: lastClose ? closeHint() : 'QR is still generating, click again in a few seconds.' });
         const qr = await QRCode.toDataURL(latestQR, { margin: 1, width: 360 });
         res.json({ qr });
     } catch (err) {
