@@ -1,20 +1,21 @@
 const { proto, initAuthCreds, BufferJSON } = require('@whiskeysockets/baileys');
 const { AuthModel } = require('./lib/database');
 
+// MongoDB backed Baileys auth state
 const useMongoDBAuthState = async () => {
     const writeData = async (data, key) => {
-        const serialized = JSON.stringify(data, BufferJSON.replacer);
-        await AuthModel.findOneAndUpdate(
-            { key },
-            { key, value: serialized },
-            { upsert: true, new: true }
-        );
+        const value = JSON.stringify(data, BufferJSON.replacer);
+        await AuthModel.updateOne({ key }, { $set: { key, value } }, { upsert: true });
     };
 
     const readData = async (key) => {
-        const doc = await AuthModel.findOne({ key });
+        const doc = await AuthModel.findOne({ key }).lean();
         if (!doc) return null;
-        return JSON.parse(doc.value, BufferJSON.reviver);
+        try {
+            return JSON.parse(doc.value, BufferJSON.reviver);
+        } catch {
+            return null;
+        }
     };
 
     const removeData = async (key) => {
@@ -33,15 +34,20 @@ const useMongoDBAuthState = async () => {
             keys: {
                 get: async (type, ids) => {
                     const data = {};
-                    await Promise.all(
-                        ids.map(async (id) => {
-                            let value = await readData(`${type}-${id}`);
-                            if (type === 'app-state-sync-key' && value) {
-                                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                            }
-                            data[id] = value;
-                        })
-                    );
+                    const keys = ids.map(id => `${type}-${id}`);
+                    const docs = await AuthModel.find({ key: { $in: keys } }).lean();
+                    const map = new Map(docs.map(d => [d.key, d.value]));
+                    for (const id of ids) {
+                        const raw = map.get(`${type}-${id}`);
+                        let value = null;
+                        if (raw) {
+                            try { value = JSON.parse(raw, BufferJSON.reviver); } catch { value = null; }
+                        }
+                        if (type === 'app-state-sync-key' && value) {
+                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                        }
+                        data[id] = value;
+                    }
                     return data;
                 },
                 set: async (data) => {
