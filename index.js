@@ -7,10 +7,12 @@ const {
     default: makeWASocket,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    makeCacheableSignalKeyStore
+    makeCacheableSignalKeyStore,
+    Browsers,
+    delay
 } = require('@whiskeysockets/baileys');
 
-const { connectDB, getSettings, updateSetting } = require('./lib/database');
+const { connectDB, getSettings, updateSetting, AuthModel } = require('./lib/database');
 const { useMongoDBAuthState } = require('./auth');
 
 const app = express();
@@ -24,7 +26,7 @@ let isConnected = false;
 let latestQR = null;
 const commands = new Map();
 
-// Dynamically load all commands from /commands folder
+// Load all commands dynamically from /commands folder
 function loadCommands() {
     commands.clear();
     const commandsDir = path.join(__dirname, 'commands');
@@ -46,12 +48,23 @@ function loadCommands() {
             console.error(`❌ Error loading command ${file}:`, err);
         }
     }
-    console.log(`⚡ [HESHAN OFC] Loaded ${files.length} command files successfully.`);
+    console.log(`⚡ [HESHAN OFC] Loaded ${files.length} commands.`);
 }
 
-async function startBot() {
-    await connectDB();
-    loadCommands();
+// Start WhatsApp Socket (cleanStart = true wipes stale auth before pairing)
+async function startBot(cleanStart = false) {
+    if (sock) {
+        try {
+            sock.ev.removeAllListeners();
+            sock.ws.close();
+        } catch (e) {}
+        sock = null;
+    }
+
+    if (cleanStart) {
+        await AuthModel.deleteMany({});
+        console.log('🧹 [HESHAN OFC] Cleared old session for fresh pairing.');
+    }
 
     const { state, saveCreds, clearAllAuth } = await useMongoDBAuthState();
     const { version } = await fetchLatestBaileysVersion();
@@ -61,8 +74,7 @@ async function startBot() {
         version,
         logger,
         printQRInTerminal: false,
-        // 100% Authentic Chrome Browser Signature for Pairing Code
-        browser: ['Windows', 'Chrome', '131.0.6778.86'],
+        browser: Browsers.macOS('Chrome'),
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, logger)
@@ -92,23 +104,22 @@ async function startBot() {
 
             const selfJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
             await sock.sendMessage(selfJid, {
-                text: `🎄 *${settings.botName} IS ONLINE!* 🎅\n\n• *Browser:* Google Chrome (Windows)\n• *Prefix:* ${settings.prefix}\n• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n• *Database:* MongoDB Connected ✅`
+                text: `🎄 *${settings.botName} CONNECTED!* 🎅\n\n• *Browser:* Google Chrome\n• *Prefix:* ${settings.prefix}\n• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n• *Database:* MongoDB Active ✅`
             }).catch(() => {});
         }
 
         if (connection === 'close') {
             isConnected = false;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+            console.log(`⚠️ Connection closed (Code: ${statusCode})`);
 
-            console.log(`⚠️ Connection closed (Code: ${statusCode}). Reconnecting: ${shouldReconnect}`);
-
-            // Clear broken/logged-out auth states so next pairing works cleanly
             if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 405) {
-                console.log('🗑️ Clearing stale MongoDB auth state...');
                 await clearAllAuth();
+                console.log('🗑️ Logged out. Waiting for new pairing from web portal.');
+            } else if (state.creds?.registered) {
+                // Only auto-reconnect if device was already registered!
+                setTimeout(() => startBot(false), 3000);
             }
-            setTimeout(startBot, 3000);
         }
     });
 
@@ -188,13 +199,15 @@ async function startBot() {
             });
         } catch (err) {
             console.error(`❌ Command Error [${cmdName}]:`, err);
-            await sock.sendMessage(remoteJid, { text: `⚠️ Error executing command: ${err.message}` }, { quoted: msg });
+            await sock.sendMessage(remoteJid, { text: `⚠️ Error: ${err.message}` }, { quoted: msg });
         }
     });
+
+    return sock;
 }
 
 // ==========================================
-// EXPRESS WEB PAIRING & QR ENDPOINTS
+// WEB PAIRING & QR ENDPOINTS
 // ==========================================
 app.get('/status', (req, res) => {
     res.json({
@@ -212,22 +225,21 @@ app.get('/pair', async (req, res) => {
     if (!number || number.length < 11) {
         return res.status(400).json({ error: 'Enter full number with country code (e.g. 94719845166)' });
     }
-    if (!sock) {
-        return res.status(503).json({ error: 'Bot is starting up. Please wait 5 seconds.' });
-    }
     if (isConnected) {
         return res.status(400).json({ error: 'Bot is already linked and connected!' });
     }
 
     try {
-        // Small delay ensures socket handshake is ready before requesting code
-        await new Promise(resolve => setTimeout(resolve, 1500));
+        // Initialize a completely fresh socket right when user requests the code
+        await startBot(true);
+        await delay(2500);
+
         const code = await sock.requestPairingCode(number);
         const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
         res.json({ code: formattedCode });
     } catch (err) {
         console.error('Pairing Error:', err);
-        res.status(500).json({ error: 'Failed to generate pairing code. Refresh page and try again.' });
+        res.status(500).json({ error: 'Failed to generate pairing code. Please try again.' });
     }
 });
 
@@ -235,18 +247,32 @@ app.get('/qr', async (req, res) => {
     if (isConnected) {
         return res.status(400).json({ error: 'Bot is already linked and connected!' });
     }
-    if (!latestQR) {
-        return res.status(404).json({ error: 'QR Code is generating. Wait 3 seconds and try again.' });
-    }
     try {
+        if (!sock || !latestQR) {
+            await startBot(true);
+            await delay(3000);
+        }
+        if (!latestQR) {
+            return res.status(404).json({ error: 'QR generating, click again in 2 seconds.' });
+        }
         const qrImage = await QRCode.toDataURL(latestQR);
         res.json({ qr: qrImage });
     } catch (err) {
-        res.status(500).json({ error: 'Failed to render QR code.' });
+        res.status(500).json({ error: 'Failed to generate QR code.' });
     }
 });
 
-app.listen(PORT, () => {
+// Boot Server & Auto-Connect if already registered in MongoDB
+app.listen(PORT, async () => {
     console.log(`🌐 [HESHAN OFC] Web Server running on port ${PORT}`);
-    startBot();
+    await connectDB();
+    loadCommands();
+
+    const existingCreds = await AuthModel.findOne({ key: 'creds' });
+    if (existingCreds) {
+        console.log('🔄 [HESHAN OFC] Existing session found in MongoDB. Connecting...');
+        await startBot(false);
+    } else {
+        console.log('⏳ [HESHAN OFC] Ready for pairing via Web Portal.');
+    }
 });
