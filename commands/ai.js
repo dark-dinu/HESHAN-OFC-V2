@@ -14,17 +14,29 @@ module.exports = {
         await sock.sendMessage(msg.key.remoteJid, { react: { text: '🧠', key: msg.key } });
 
         try {
-            const res = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(text)}`, {
-                timeout: 25000
-            });
+            const res = await axios.post(
+                'https://text.pollinations.ai/',
+                {
+                    messages: [{ role: 'user', content: text }],
+                    model: 'openai'
+                },
+                {
+                    headers: { 'Content-Type': 'application/json' },
+                    timeout: 25000
+                }
+            );
+
             const answer = String(res.data || '').trim();
+            if (!answer) throw new Error('Empty AI response');
 
             await sock.sendMessage(msg.key.remoteJid, {
                 text: `🤖 *${settings.botName} AI*\n\n${answer}`
             }, { quoted: msg });
         } catch (err) {
-            console.error('[ai]', err);
-            await sock.sendMessage(msg.key.remoteJid, { text: '❌ AI service is busy right now. Try again.' }, { quoted: msg });
+            console.error('[ai]', err.message);
+            await sock.sendMessage(msg.key.remoteJid, {
+                text: `❌ AI Error: ${err.message}`
+            }, { quoted: msg });
         }
     }
 };
