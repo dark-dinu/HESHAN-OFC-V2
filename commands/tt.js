@@ -2,8 +2,7 @@ const axios = require('axios');
 
 const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
-const pendingTt = new Map();
-const lastChatPending = new Map();
+const pendingByChat = new Map();
 const attachedSockets = new WeakSet();
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
@@ -35,9 +34,9 @@ function unwrapMessage(m) {
     return cur || {};
 }
 
-function getReplyTextAndStanza(rawMsg) {
+function extractText(rawMsg) {
     const m = unwrapMessage(rawMsg?.message);
-    const choice = (
+    return (
         m.conversation ||
         m.extendedTextMessage?.text ||
         m.imageMessage?.caption ||
@@ -46,17 +45,6 @@ function getReplyTextAndStanza(rawMsg) {
         m.listResponseMessage?.singleSelectReply?.selectedRowId ||
         ''
     ).trim();
-
-    const stanzaId =
-        m.extendedTextMessage?.contextInfo?.stanzaId ||
-        m.imageMessage?.contextInfo?.stanzaId ||
-        m.videoMessage?.contextInfo?.stanzaId ||
-        m.audioMessage?.contextInfo?.stanzaId ||
-        m.documentMessage?.contextInfo?.stanzaId ||
-        rawMsg?.message?.extendedTextMessage?.contextInfo?.stanzaId ||
-        null;
-
-    return { choice, stanzaId };
 }
 
 function collectUrls(root) {
@@ -201,7 +189,6 @@ async function deliverVideo(sock, chatId, msg, urls, caption, fileName) {
 
     let lastErr = 'Failed to send video';
 
-    // 1. Try buffer download + video message, then document fallback
     for (const u of list) {
         try {
             const buf = await downloadBuffer(u);
@@ -227,7 +214,6 @@ async function deliverVideo(sock, chatId, msg, urls, caption, fileName) {
         }
     }
 
-    // 2. Direct URL fallback to WhatsApp
     for (const u of list) {
         try {
             await sock.sendMessage(chatId, {
@@ -291,21 +277,16 @@ function attachReplyListener(sock) {
         for (const msg of messages) {
             try {
                 if (!msg?.message) continue;
-                const { choice, stanzaId } = getReplyTextAndStanza(msg);
+                const choice = extractText(msg);
                 if (!['1', '2', '3'].includes(choice)) continue;
 
                 const chatId = msg.key.remoteJid;
-                let entry = stanzaId && pendingTt.has(stanzaId) ? pendingTt.get(stanzaId) : null;
-
-                // Fallback to recent card in the same chat if stanzaId wasn't matched
-                if (!entry && chatId && lastChatPending.has(chatId)) {
-                    const recent = lastChatPending.get(chatId);
-                    if (recent && Date.now() - recent.createdAt < 5 * 60 * 1000) {
-                        entry = recent;
-                    }
-                }
-
+                const entry = chatId ? pendingByChat.get(chatId) : null;
                 if (!entry) continue;
+                if (Date.now() - entry.createdAt > 10 * 60 * 1000) {
+                    pendingByChat.delete(chatId);
+                    continue;
+                }
 
                 await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
 
@@ -411,17 +392,11 @@ module.exports = {
                 sentCard = await sock.sendMessage(msg.key.remoteJid, { text: cardText }, { quoted: msg });
             }
 
-            const record = {
+            pendingByChat.set(msg.key.remoteJid, {
                 sourceUrl: rawUrl,
                 data: info,
                 createdAt: Date.now()
-            };
-
-            if (sentCard?.key?.id) {
-                pendingTt.set(sentCard.key.id, record);
-                setTimeout(() => pendingTt.delete(sentCard.key.id), 10 * 60 * 1000);
-            }
-            lastChatPending.set(msg.key.remoteJid, record);
+            });
         } catch (err) {
             console.error('[tt]', err.message);
             await sock.sendMessage(msg.key.remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
