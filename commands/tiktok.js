@@ -3,9 +3,10 @@ const axios = require('axios');
 const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
 const pendingTt = new Map();
+const lastChatPending = new Map();
 const attachedSockets = new WeakSet();
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
 
 function extractUrl(text) {
     const match = String(text || '').match(/https?:\/\/[^\s]+/i);
@@ -21,12 +22,14 @@ function fixUrl(u) {
 
 function unwrapMessage(m) {
     let cur = m;
-    while (cur) {
+    let guard = 0;
+    while (cur && guard++ < 8) {
         if (cur.ephemeralMessage?.message) { cur = cur.ephemeralMessage.message; continue; }
         if (cur.viewOnceMessage?.message) { cur = cur.viewOnceMessage.message; continue; }
         if (cur.viewOnceMessageV2?.message) { cur = cur.viewOnceMessageV2.message; continue; }
         if (cur.viewOnceMessageV2Extension?.message) { cur = cur.viewOnceMessageV2Extension.message; continue; }
         if (cur.editedMessage?.message) { cur = cur.editedMessage.message; continue; }
+        if (cur.associatedChildMessage?.message) { cur = cur.associatedChildMessage.message; continue; }
         break;
     }
     return cur || {};
@@ -39,6 +42,8 @@ function getReplyTextAndStanza(rawMsg) {
         m.extendedTextMessage?.text ||
         m.imageMessage?.caption ||
         m.videoMessage?.caption ||
+        m.buttonsResponseMessage?.selectedButtonId ||
+        m.listResponseMessage?.singleSelectReply?.selectedRowId ||
         ''
     ).trim();
 
@@ -48,6 +53,7 @@ function getReplyTextAndStanza(rawMsg) {
         m.videoMessage?.contextInfo?.stanzaId ||
         m.audioMessage?.contextInfo?.stanzaId ||
         m.documentMessage?.contextInfo?.stanzaId ||
+        rawMsg?.message?.extendedTextMessage?.contextInfo?.stanzaId ||
         null;
 
     return { choice, stanzaId };
@@ -68,7 +74,7 @@ function collectUrls(root) {
                     if (!audios.includes(node)) audios.push(node);
                 } else if (
                     k.includes('play') || k.includes('video') || k.includes('wm') ||
-                    k.includes('nowm') || k.includes('watermark') || k.includes('url') ||
+                    k.includes('nowm') || k.includes('watermark') || k.includes('download') || k.includes('url') ||
                     u.includes('.mp4') || u.includes('tiktokcdn') || u.includes('tikwm')
                 ) {
                     if (!videos.includes(node)) videos.push(node);
@@ -89,9 +95,11 @@ function collectUrls(root) {
 
 async function fetchTikTokPayload(targetUrl) {
     const endpoints = [
-        `https://api.chamindu.site/api/v1/tiktok?url=${encodeURIComponent(targetUrl)}&api_key=${API_KEY}`,
-        `https://tikwm.com/api/?url=${encodeURIComponent(targetUrl)}&hd=1`
+        `https://tikwm.com/api/?url=${encodeURIComponent(targetUrl)}&hd=1`,
+        `https://api.chamindu.site/api/v1/tiktok?url=${encodeURIComponent(targetUrl)}&api_key=${API_KEY}`
     ];
+
+    let best = null;
 
     for (const ep of endpoints) {
         try {
@@ -133,73 +141,145 @@ async function fetchTikTokPayload(targetUrl) {
                 null
             );
 
+            const payload = {
+                noWatermark,
+                watermark,
+                audio,
+                title: d?.title || d?.desc || d?.caption || 'TikTok Video',
+                author: d?.author?.nickname || d?.author?.unique_id || (typeof d?.author === 'string' ? d.author : null) || 'TikTok Creator',
+                duration: d?.duration ? `${d.duration}s` : 'N/A',
+                thumbnail: fixUrl(d?.cover || d?.origin_cover || d?.thumbnail || d?.thumb || null)
+            };
+
             if (noWatermark || watermark || audio) {
-                return {
-                    noWatermark,
-                    watermark,
-                    audio,
-                    title: d?.title || d?.desc || d?.caption || 'TikTok Video',
-                    author: d?.author?.nickname || d?.author?.unique_id || (typeof d?.author === 'string' ? d.author : null) || 'TikTok Creator',
-                    duration: d?.duration ? `${d.duration}s` : 'N/A',
-                    thumbnail: fixUrl(d?.cover || d?.origin_cover || d?.thumbnail || d?.thumb || null)
-                };
+                if (!best) best = payload;
+                else {
+                    best.noWatermark = best.noWatermark || payload.noWatermark;
+                    best.watermark = best.watermark || payload.watermark;
+                    best.audio = best.audio || payload.audio;
+                }
+                if (best.noWatermark && best.watermark) break;
             }
         } catch (_) {}
     }
 
-    throw new Error('Could not fetch TikTok media links.');
+    if (!best) throw new Error('Could not fetch TikTok media links.');
+    return best;
 }
 
 async function downloadBuffer(url) {
-    const headers = { 'User-Agent': UA, 'Accept': '*/*' };
-    if (!/tikwm\.com/i.test(url)) headers['Referer'] = 'https://www.tiktok.com/';
+    const headers = {
+        'User-Agent': UA,
+        'Accept': '*/*'
+    };
+    if (!/tikwm\.com/i.test(url)) {
+        headers['Referer'] = 'https://www.tiktok.com/';
+    }
 
     const res = await axios.get(url, {
         responseType: 'arraybuffer',
-        timeout: 60000,
+        timeout: 45000,
         maxRedirects: 5,
         headers
     });
 
     const ct = String(res.headers['content-type'] || '');
-    if (/text\/|json/i.test(ct)) throw new Error('Not a media file: ' + ct);
+    if (/text\/html|application\/json/i.test(ct)) {
+        throw new Error(`Invalid content-type: ${ct}`);
+    }
 
     const buf = Buffer.from(res.data);
     if (!buf || buf.length < 2048) {
-        throw new Error(`Invalid/empty file (${buf?.length || 0} bytes)`);
+        throw new Error(`Empty/corrupt media (${buf?.length || 0} bytes)`);
     }
     return buf;
 }
 
-async function downloadFirst(candidates) {
-    let lastErr = '';
-    for (const u of candidates) {
+async function deliverVideo(sock, chatId, msg, urls, caption, fileName) {
+    const list = [...new Set((Array.isArray(urls) ? urls : [urls]).filter(Boolean))];
+    if (!list.length) throw new Error('Video link not available');
+
+    let lastErr = 'Failed to send video';
+
+    // 1. Try buffer download + video message, then document fallback
+    for (const u of list) {
         try {
-            return await downloadBuffer(u);
-        } catch (e) {
-            lastErr = e.message;
-            console.error('[tt] download failed:', u, '->', e.message);
+            const buf = await downloadBuffer(u);
+            try {
+                await sock.sendMessage(chatId, {
+                    video: buf,
+                    mimetype: 'video/mp4',
+                    caption
+                }, { quoted: msg });
+                return;
+            } catch (sendErr) {
+                lastErr = sendErr.message;
+                await sock.sendMessage(chatId, {
+                    document: buf,
+                    mimetype: 'video/mp4',
+                    fileName,
+                    caption
+                }, { quoted: msg });
+                return;
+            }
+        } catch (dlErr) {
+            lastErr = dlErr.message;
         }
     }
-    throw new Error(lastErr || 'Failed to download video');
+
+    // 2. Direct URL fallback to WhatsApp
+    for (const u of list) {
+        try {
+            await sock.sendMessage(chatId, {
+                video: { url: u },
+                mimetype: 'video/mp4',
+                caption
+            }, { quoted: msg });
+            return;
+        } catch (urlErr) {
+            lastErr = urlErr.message;
+        }
+    }
+
+    throw new Error(lastErr);
 }
 
-async function sendVideo(sock, chatId, msg, buf, caption, fileName) {
-    try {
-        await sock.sendMessage(chatId, {
-            video: buf,
-            mimetype: 'video/mp4',
-            caption
-        }, { quoted: msg });
-    } catch (e) {
-        console.error('[tt] video send failed, sending as document:', e.message);
-        await sock.sendMessage(chatId, {
-            document: buf,
-            mimetype: 'video/mp4',
-            fileName,
-            caption
-        }, { quoted: msg });
+async function deliverAudio(sock, chatId, msg, urls) {
+    const list = [...new Set((Array.isArray(urls) ? urls : [urls]).filter(Boolean))];
+    if (!list.length) throw new Error('Audio link not available');
+
+    let lastErr = 'Failed to send audio';
+
+    for (const u of list) {
+        try {
+            const buf = await downloadBuffer(u);
+            await sock.sendMessage(chatId, {
+                audio: buf,
+                mimetype: 'audio/mp4',
+                ptt: false,
+                fileName: 'HESHAN_OFC_TT_AUDIO.mp3'
+            }, { quoted: msg });
+            return;
+        } catch (e) {
+            lastErr = e.message;
+        }
     }
+
+    for (const u of list) {
+        try {
+            await sock.sendMessage(chatId, {
+                audio: { url: u },
+                mimetype: 'audio/mp4',
+                ptt: false,
+                fileName: 'HESHAN_OFC_TT_AUDIO.mp3'
+            }, { quoted: msg });
+            return;
+        } catch (e) {
+            lastErr = e.message;
+        }
+    }
+
+    throw new Error(lastErr);
 }
 
 function attachReplyListener(sock) {
@@ -213,10 +293,19 @@ function attachReplyListener(sock) {
                 if (!msg?.message) continue;
                 const { choice, stanzaId } = getReplyTextAndStanza(msg);
                 if (!['1', '2', '3'].includes(choice)) continue;
-                if (!stanzaId || !pendingTt.has(stanzaId)) continue;
 
-                const entry = pendingTt.get(stanzaId);
                 const chatId = msg.key.remoteJid;
+                let entry = stanzaId && pendingTt.has(stanzaId) ? pendingTt.get(stanzaId) : null;
+
+                // Fallback to recent card in the same chat if stanzaId wasn't matched
+                if (!entry && chatId && lastChatPending.has(chatId)) {
+                    const recent = lastChatPending.get(chatId);
+                    if (recent && Date.now() - recent.createdAt < 5 * 60 * 1000) {
+                        entry = recent;
+                    }
+                }
+
+                if (!entry) continue;
 
                 await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
 
@@ -228,29 +317,30 @@ function attachReplyListener(sock) {
                 const caption = `🎵 *${fresh.title}*\n\n${FOOTER}`;
 
                 if (choice === '1') {
-                    const candidates = [fresh.noWatermark, fresh.watermark].filter(Boolean);
-                    if (!candidates.length) throw new Error('No-watermark video URL not found');
-
-                    const buf = await downloadFirst(candidates);
-                    await sendVideo(sock, chatId, msg, buf, caption, 'HESHAN_OFC_TT_NOWM.mp4');
-
+                    await deliverVideo(
+                        sock,
+                        chatId,
+                        msg,
+                        [fresh.noWatermark, entry.data?.noWatermark, fresh.watermark, entry.data?.watermark],
+                        caption,
+                        'HESHAN_OFC_TT_NOWM.mp4'
+                    );
                 } else if (choice === '2') {
-                    const candidates = [fresh.watermark, fresh.noWatermark].filter(Boolean);
-                    if (!candidates.length) throw new Error('Watermark video URL not found');
-
-                    const buf = await downloadFirst(candidates);
-                    await sendVideo(sock, chatId, msg, buf, caption, 'HESHAN_OFC_TT_WM.mp4');
-
+                    await deliverVideo(
+                        sock,
+                        chatId,
+                        msg,
+                        [fresh.watermark, entry.data?.watermark, fresh.noWatermark, entry.data?.noWatermark],
+                        caption,
+                        'HESHAN_OFC_TT_WM.mp4'
+                    );
                 } else if (choice === '3') {
-                    const audioUrl = fresh.audio || fresh.noWatermark || fresh.watermark;
-                    if (!audioUrl) throw new Error('Audio URL not found');
-
-                    const audioBuf = await downloadBuffer(audioUrl);
-                    await sock.sendMessage(chatId, {
-                        audio: audioBuf,
-                        mimetype: 'audio/mpeg',
-                        fileName: 'HESHAN_OFC_TT_AUDIO.mp3'
-                    }, { quoted: msg });
+                    await deliverAudio(
+                        sock,
+                        chatId,
+                        msg,
+                        [fresh.audio, entry.data?.audio, fresh.noWatermark, fresh.watermark]
+                    );
                 }
 
                 await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } }).catch(() => {});
@@ -321,13 +411,17 @@ module.exports = {
                 sentCard = await sock.sendMessage(msg.key.remoteJid, { text: cardText }, { quoted: msg });
             }
 
+            const record = {
+                sourceUrl: rawUrl,
+                data: info,
+                createdAt: Date.now()
+            };
+
             if (sentCard?.key?.id) {
-                pendingTt.set(sentCard.key.id, {
-                    sourceUrl: rawUrl,
-                    data: info
-                });
+                pendingTt.set(sentCard.key.id, record);
                 setTimeout(() => pendingTt.delete(sentCard.key.id), 10 * 60 * 1000);
             }
+            lastChatPending.set(msg.key.remoteJid, record);
         } catch (err) {
             console.error('[tt]', err.message);
             await sock.sendMessage(msg.key.remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
