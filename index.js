@@ -138,8 +138,14 @@ function attachSocketHelpers(s) {
         if (typeof src !== 'string') return Buffer.alloc(0);
         if (/^data:.*?\/.*?;base64,/i.test(src)) return Buffer.from(src.split(',')[1], 'base64');
         if (/^https?:\/\//i.test(src)) {
-            const res = await fetch(src);
-            return Buffer.from(await res.arrayBuffer());
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 30000);
+            try {
+                const res = await fetch(src, { signal: controller.signal });
+                return Buffer.from(await res.arrayBuffer());
+            } finally {
+                clearTimeout(timer);
+            }
         }
         if (fs.existsSync(src)) return fs.readFileSync(src);
         return Buffer.alloc(0);
