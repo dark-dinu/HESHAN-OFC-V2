@@ -187,7 +187,7 @@ module.exports = {
                 `1️⃣  *Audio File* 🎵 _(MP3)_\n` +
                 `2️⃣  *Document File* 📄 _(HQ File)_\n` +
                 `3️⃣  *Voice Note* 🎙️ _(PTT)_\n\n` +
-                `_⚡ Powered by ${settings.botName}_`;
+                `> ᴩᴏᴡᴇᴇʀ ʙY ${settings.botName}_`;
 
             const sentCard = thumbnail
                 ? await sock.sendMessage(msg.key.remoteJid, { image: { url: thumbnail }, caption: cardText }, { quoted: msg })
