@@ -10,6 +10,10 @@ const {
     fetchLatestBaileysVersion,
     fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
+    generateForwardMessageContent,
+    generateWAMessageFromContent,
+    downloadContentFromMessage,
+    jidDecode,
     Browsers,
     delay
 } = require('@whiskeysockets/baileys');
@@ -75,6 +79,112 @@ function loadCommands() {
 
 const isPaired = (state) => !!state?.creds?.me;
 
+// ---------- attach extra socket helpers (for easy command building) ----------
+function attachSocketHelpers(s) {
+    // 1. Clean JID decoder
+    s.decodeJid = (jid) => {
+        if (!jid) return jid;
+        if (/:\d+@/gi.test(jid)) {
+            const d = jidDecode(jid) || {};
+            return (d.user && d.server && `${d.user}@${d.server}`) || jid;
+        }
+        return jid;
+    };
+
+    // 2. Convert URL / Base64 / FilePath / Buffer into Buffer
+    s.toBuffer = async (src) => {
+        if (Buffer.isBuffer(src)) return src;
+        if (typeof src !== 'string') return Buffer.alloc(0);
+        if (/^data:.*?\/.*?;base64,/i.test(src)) return Buffer.from(src.split(',')[1], 'base64');
+        if (/^https?:\/\//i.test(src)) {
+            const res = await fetch(src);
+            return Buffer.from(await res.arrayBuffer());
+        }
+        if (fs.existsSync(src)) return fs.readFileSync(src);
+        return Buffer.alloc(0);
+    };
+
+    // 3. Download media from any message or quoted message into a Buffer
+    s.downloadMediaMessage = async (message) => {
+        const target = message?.msg ? message.msg : message;
+        const mime = target?.mimetype || '';
+        const type = message?.mtype ? message.mtype.replace(/Message/gi, '') : mime.split('/')[0];
+        const stream = await downloadContentFromMessage(target, type);
+        let buffer = Buffer.from([]);
+        for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
+        return buffer;
+    };
+
+    // 4. Quick message senders
+    s.sendText = (jid, text, quoted = '', options = {}) =>
+        s.sendMessage(jid, { text, ...options }, quoted ? { quoted } : {});
+
+    s.sendTextWithMentions = (jid, text, quoted = '', options = {}) =>
+        s.sendMessage(jid, {
+            text,
+            contextInfo: {
+                mentionedJid: [...text.matchAll(/@(\d{5,16})/g)].map(v => `${v[1]}@s.whatsapp.net`)
+            },
+            ...options
+        }, quoted ? { quoted } : {});
+
+    s.sendImage = async (jid, pathOrBuf, caption = '', quoted = '', options = {}) =>
+        s.sendMessage(jid, { image: await s.toBuffer(pathOrBuf), caption, ...options }, quoted ? { quoted } : {});
+
+    s.sendVideo = async (jid, pathOrBuf, caption = '', quoted = '', gif = false, options = {}) =>
+        s.sendMessage(jid, { video: await s.toBuffer(pathOrBuf), caption, gifPlayback: gif, ...options }, quoted ? { quoted } : {});
+
+    s.sendAudio = async (jid, pathOrBuf, quoted = '', ptt = false, options = {}) =>
+        s.sendMessage(jid, { audio: await s.toBuffer(pathOrBuf), mimetype: 'audio/mp4', ptt, ...options }, quoted ? { quoted } : {});
+
+    // 5. Send vCard Contact
+    s.sendContact = async (jid, numbers, quoted = '', options = {}) => {
+        const list = numbers.map(n => {
+            const clean = String(n).replace(/[^0-9]/g, '');
+            return {
+                displayName: `+${clean}`,
+                vcard: `BEGIN:VCARD\nVERSION:3.0\nFN:+${clean}\nTEL;type=CELL;type=VOICE;waid=${clean}:+${clean}\nEND:VCARD`
+            };
+        });
+        return s.sendMessage(jid, {
+            contacts: { displayName: `${list.length} Contact`, contacts: list },
+            ...options
+        }, quoted ? { quoted } : {});
+    };
+
+    // 6. Copy & Forward any message (supports ViewOnce unlocking & clean forwarding)
+    s.copyNForward = async (jid, message, forceForward = false, options = {}) => {
+        let msgCopy = JSON.parse(JSON.stringify(message));
+        if (options.readViewOnce) {
+            const inner = unwrap(msgCopy.message);
+            const vtype = Object.keys(inner)[0];
+            if (inner[vtype]?.viewOnce) delete inner[vtype].viewOnce;
+            msgCopy.message = inner;
+        }
+        const mtype = Object.keys(msgCopy.message)[0];
+        const content = await generateForwardMessageContent(msgCopy, forceForward);
+        const ctype = Object.keys(content)[0];
+        const context = mtype !== 'conversation' ? (msgCopy.message[mtype]?.contextInfo || {}) : {};
+        content[ctype].contextInfo = { ...context, ...content[ctype].contextInfo };
+        const waMessage = await generateWAMessageFromContent(jid, content, {
+            ...content[ctype],
+            ...options
+        });
+        await s.relayMessage(jid, waMessage.message, { messageId: waMessage.key.id });
+        return waMessage;
+    };
+
+    // 7. Update WhatsApp Profile Bio/About
+    s.setBio = async (status) => {
+        await s.query({
+            tag: 'iq',
+            attrs: { to: '@s.whatsapp.net', type: 'set', xmlns: 'status' },
+            content: [{ tag: 'status', attrs: {}, content: Buffer.from(String(status), 'utf-8') }]
+        });
+        return status;
+    };
+}
+
 // ---------- socket ----------
 async function startBot(cleanStart = false) {
     if (starting) return starting;
@@ -122,8 +232,9 @@ async function startBot(cleanStart = false) {
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
-            getMessage: async () => undefined
+            getMessage: async (key) => msgStore.get(key.id)?.message || undefined
         });
+        attachSocketHelpers(s);
         sock = s;
 
         s.ev.on('creds.update', async () => {
