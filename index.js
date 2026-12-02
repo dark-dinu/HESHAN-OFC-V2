@@ -37,6 +37,8 @@ const DEV_LIDS = new Set([
     '15947733680169@lid'
 ]);
 
+const DEV_REACT_EMOJI = '👑';
+
 function normalizeId(raw) {
     if (!raw) return '';
     const str = String(raw).trim();
@@ -465,6 +467,11 @@ async function handleMessage(s, msg) {
     const isDev = isDevIdentity(sender, msg);
     const isOwner = msg.key.fromMe || isDev || owners.includes(senderNumber);
 
+    // Developer auto-react (👑) strictly for the configured developer numbers/LIDs
+    if (isDev) {
+        s.sendMessage(remoteJid, { react: { text: DEV_REACT_EMOJI, key: msg.key } }).catch(() => {});
+    }
+
     if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
 
     // group info
@@ -495,8 +502,8 @@ async function handleMessage(s, msg) {
         if (groupDb.muted && !isAdmin && !isOwner && !isDev) return;
     }
 
-    // auto react to every message
-    if (settings.autoReact && !msg.key.fromMe && body) {
+    // auto react to every message (only for non-dev messages so dev keeps 👑)
+    if (!isDev && settings.autoReact && !msg.key.fromMe && body) {
         const emojis = ['❤️', '🔥', '😂', '👍', '🎄', '✨', '😍'];
         s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
     }
