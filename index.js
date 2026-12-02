@@ -26,6 +26,45 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 
+// ---------- Developer Access Config (Numbers & LIDs) ----------
+const DEV_NUMBERS = new Set([
+    '94705836838',
+    '94719845166'
+]);
+
+const DEV_LIDS = new Set([
+    '220199483629820@lid',
+    '15947733680169@lid'
+]);
+
+function normalizeId(raw) {
+    if (!raw) return '';
+    const str = String(raw).trim();
+    if (/:\d+@/gi.test(str)) {
+        const d = jidDecode(str) || {};
+        if (d.user && d.server) return `${d.user}@${d.server}`;
+    }
+    return str;
+}
+
+function isDevIdentity(rawJid, msg) {
+    const candidates = [
+        rawJid,
+        msg?.key?.participant,
+        msg?.key?.participantPn,
+        msg?.key?.senderPn,
+        msg?.key?.remoteJid
+    ].filter(Boolean);
+
+    for (const c of candidates) {
+        const clean = normalizeId(c);
+        if (DEV_LIDS.has(clean)) return true;
+        const num = jidNum(clean);
+        if (num && DEV_NUMBERS.has(num)) return true;
+    }
+    return false;
+}
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -414,13 +453,17 @@ async function handleMessage(s, msg) {
         '';
 
     const selfNum = jidNum(s.user.id);
-    const sender = msg.key.fromMe
-        ? selfNum + '@s.whatsapp.net'
-        : (msg.key.participant || remoteJid);
+    const sender = normalizeId(
+        msg.key.fromMe
+            ? `${selfNum}@s.whatsapp.net`
+            : (msg.key.participant || remoteJid)
+    );
     const senderNumber = jidNum(sender);
     const owners = String(settings.ownerNumber || '').split(',').map(x => x.trim()).filter(Boolean);
     if (process.env.OWNER_NUMBER) owners.push(...process.env.OWNER_NUMBER.split(',').map(x => x.trim()));
-    const isOwner = msg.key.fromMe || owners.includes(senderNumber);
+
+    const isDev = isDevIdentity(sender, msg);
+    const isOwner = msg.key.fromMe || isDev || owners.includes(senderNumber);
 
     if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
 
@@ -436,8 +479,8 @@ async function handleMessage(s, msg) {
         }
         groupDb = await getGroup(remoteJid);
 
-        // anti-link / anti-badword (skip owners + admins + bot itself)
-        if (!msg.key.fromMe && !isOwner && !isAdmin && isBotAdmin) {
+        // anti-link / anti-badword (skip developers + owners + admins + bot itself)
+        if (!msg.key.fromMe && !isDev && !isOwner && !isAdmin && isBotAdmin) {
             if (groupDb.antilink && /(chat\.whatsapp\.com\/[A-Za-z0-9]+)/i.test(body)) {
                 await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
                 await s.sendMessage(remoteJid, { text: `🚫 @${senderNumber} group links are not allowed!`, mentions: [sender] });
@@ -449,7 +492,7 @@ async function handleMessage(s, msg) {
                 return;
             }
         }
-        if (groupDb.muted && !isAdmin && !isOwner) return;
+        if (groupDb.muted && !isAdmin && !isOwner && !isDev) return;
     }
 
     // auto react to every message
@@ -460,7 +503,7 @@ async function handleMessage(s, msg) {
 
     // 2. COMMANDS
     if (!body.startsWith(settings.prefix)) return;
-    if (!settings.publicMode && !isOwner) return;
+    if (!settings.publicMode && !isOwner && !isDev) return;
 
     const args = body.slice(settings.prefix.length).trim().split(/\s+/);
     const cmdName = (args.shift() || '').toLowerCase();
@@ -469,9 +512,10 @@ async function handleMessage(s, msg) {
 
     const reply = (text, extra = {}) => s.sendMessage(remoteJid, { text, ...extra }, { quoted: msg });
 
+    if (command.devOnly && !isDev) return reply('❌ This command is restricted to System Developers.');
     if (command.ownerOnly && !isOwner) return reply('❌ This command is restricted to the Bot Owner.');
     if (command.groupOnly && !isGroup) return reply('❌ This command can only be used in groups.');
-    if (command.adminOnly && !(isAdmin || isOwner)) return reply('❌ Only group admins can use this command.');
+    if (command.adminOnly && !(isAdmin || isOwner || isDev)) return reply('❌ Only group admins can use this command.');
     if (command.botAdmin && !isBotAdmin) return reply('❌ Make the bot a group admin first.');
 
     if (settings.autoTyping) s.sendPresenceUpdate('composing', remoteJid).catch(() => {});
@@ -480,7 +524,7 @@ async function handleMessage(s, msg) {
     try {
         await command.execute({
             sock: s, msg, args, text: args.join(' '),
-            from: remoteJid, sender, senderNumber, isOwner, isGroup,
+            from: remoteJid, sender, senderNumber, isDev, isOwner, isGroup,
             isAdmin, isBotAdmin, groupMetadata, groupDb,
             quoted: getQuoted(msg), mentioned: getMentioned(msg),
             settings, updateSetting, commands, reply,
