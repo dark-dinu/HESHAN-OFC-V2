@@ -1,6 +1,6 @@
 const axios = require('axios');
 
-const API_KEY = 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
+const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
 const pendingTt = new Map();
 const attachedSockets = new WeakSet();
@@ -10,6 +10,13 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 function extractUrl(text) {
     const match = String(text || '').match(/https?:\/\/[^\s]+/i);
     return match ? match[0].replace(/[)\]>.,]+$/g, '') : '';
+}
+
+function fixUrl(u) {
+    if (!u || typeof u !== 'string') return null;
+    if (u.startsWith('//')) return 'https:' + u;
+    if (u.startsWith('/')) return 'https://www.tikwm.com' + u;
+    return u;
 }
 
 function unwrapMessage(m) {
@@ -82,8 +89,8 @@ function collectUrls(root) {
 
 async function fetchTikTokPayload(targetUrl) {
     const endpoints = [
-        `https://tikwm.com/api/?url=${encodeURIComponent(targetUrl)}&hd=1`,
-        `https://api.chamindu.site/api/v1/tiktok?url=${encodeURIComponent(targetUrl)}&api_key=${API_KEY}`
+        `https://api.chamindu.site/api/v1/tiktok?url=${encodeURIComponent(targetUrl)}&api_key=${API_KEY}`,
+        `https://tikwm.com/api/?url=${encodeURIComponent(targetUrl)}&hd=1`
     ];
 
     for (const ep of endpoints) {
@@ -97,31 +104,34 @@ async function fetchTikTokPayload(targetUrl) {
 
             const { videos, audios } = collectUrls(d);
 
-            const noWatermark =
+            const noWatermark = fixUrl(
                 d?.hdplay ||
                 d?.play ||
                 d?.no_watermark ||
                 d?.noWatermark ||
                 d?.nowm ||
                 videos[0] ||
-                null;
+                null
+            );
 
-            const watermark =
+            const watermark = fixUrl(
                 d?.wmplay ||
                 d?.watermark ||
                 d?.with_watermark ||
                 d?.wm ||
                 videos[1] ||
                 videos[0] ||
-                null;
+                null
+            );
 
-            const audio =
+            const audio = fixUrl(
                 d?.music ||
                 d?.music_url ||
                 d?.audio ||
                 d?.mp3 ||
                 audios[0] ||
-                null;
+                null
+            );
 
             if (noWatermark || watermark || audio) {
                 return {
@@ -129,9 +139,9 @@ async function fetchTikTokPayload(targetUrl) {
                     watermark,
                     audio,
                     title: d?.title || d?.desc || d?.caption || 'TikTok Video',
-                    author: d?.author?.nickname || d?.author?.unique_id || d?.author || 'TikTok Creator',
+                    author: d?.author?.nickname || d?.author?.unique_id || (typeof d?.author === 'string' ? d.author : null) || 'TikTok Creator',
                     duration: d?.duration ? `${d.duration}s` : 'N/A',
-                    thumbnail: d?.cover || d?.origin_cover || d?.thumbnail || d?.thumb || null
+                    thumbnail: fixUrl(d?.cover || d?.origin_cover || d?.thumbnail || d?.thumb || null)
                 };
             }
         } catch (_) {}
@@ -141,21 +151,55 @@ async function fetchTikTokPayload(targetUrl) {
 }
 
 async function downloadBuffer(url) {
+    const headers = { 'User-Agent': UA, 'Accept': '*/*' };
+    if (!/tikwm\.com/i.test(url)) headers['Referer'] = 'https://www.tiktok.com/';
+
     const res = await axios.get(url, {
         responseType: 'arraybuffer',
-        timeout: 45000,
+        timeout: 60000,
         maxRedirects: 5,
-        headers: {
-            'User-Agent': UA,
-            'Referer': 'https://www.tiktok.com/',
-            'Accept': '*/*'
-        }
+        headers
     });
+
+    const ct = String(res.headers['content-type'] || '');
+    if (/text\/|json/i.test(ct)) throw new Error('Not a media file: ' + ct);
+
     const buf = Buffer.from(res.data);
     if (!buf || buf.length < 2048) {
         throw new Error(`Invalid/empty file (${buf?.length || 0} bytes)`);
     }
     return buf;
+}
+
+async function downloadFirst(candidates) {
+    let lastErr = '';
+    for (const u of candidates) {
+        try {
+            return await downloadBuffer(u);
+        } catch (e) {
+            lastErr = e.message;
+            console.error('[tt] download failed:', u, '->', e.message);
+        }
+    }
+    throw new Error(lastErr || 'Failed to download video');
+}
+
+async function sendVideo(sock, chatId, msg, buf, caption, fileName) {
+    try {
+        await sock.sendMessage(chatId, {
+            video: buf,
+            mimetype: 'video/mp4',
+            caption
+        }, { quoted: msg });
+    } catch (e) {
+        console.error('[tt] video send failed, sending as document:', e.message);
+        await sock.sendMessage(chatId, {
+            document: buf,
+            mimetype: 'video/mp4',
+            fileName,
+            caption
+        }, { quoted: msg });
+    }
 }
 
 function attachReplyListener(sock) {
@@ -176,7 +220,6 @@ function attachReplyListener(sock) {
 
                 await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
 
-                // Fetch fresh payload at download time so signed CDN URLs are never expired
                 let fresh = entry.data;
                 try {
                     fresh = await fetchTikTokPayload(entry.sourceUrl);
@@ -188,63 +231,15 @@ function attachReplyListener(sock) {
                     const candidates = [fresh.noWatermark, fresh.watermark].filter(Boolean);
                     if (!candidates.length) throw new Error('No-watermark video URL not found');
 
-                    let buf = null;
-                    let lastErr = '';
-                    for (const u of candidates) {
-                        try {
-                            buf = await downloadBuffer(u);
-                            break;
-                        } catch (e) {
-                            lastErr = e.message;
-                        }
-                    }
-                    if (!buf) throw new Error(lastErr || 'Failed to download video');
-
-                    try {
-                        await sock.sendMessage(chatId, {
-                            video: buf,
-                            mimetype: 'video/mp4',
-                            caption
-                        }, { quoted: msg });
-                    } catch {
-                        await sock.sendMessage(chatId, {
-                            document: buf,
-                            mimetype: 'video/mp4',
-                            fileName: 'HESHAN_OFC_TT_NOWM.mp4',
-                            caption
-                        }, { quoted: msg });
-                    }
+                    const buf = await downloadFirst(candidates);
+                    await sendVideo(sock, chatId, msg, buf, caption, 'HESHAN_OFC_TT_NOWM.mp4');
 
                 } else if (choice === '2') {
                     const candidates = [fresh.watermark, fresh.noWatermark].filter(Boolean);
                     if (!candidates.length) throw new Error('Watermark video URL not found');
 
-                    let buf = null;
-                    let lastErr = '';
-                    for (const u of candidates) {
-                        try {
-                            buf = await downloadBuffer(u);
-                            break;
-                        } catch (e) {
-                            lastErr = e.message;
-                        }
-                    }
-                    if (!buf) throw new Error(lastErr || 'Failed to download video');
-
-                    try {
-                        await sock.sendMessage(chatId, {
-                            video: buf,
-                            mimetype: 'video/mp4',
-                            caption
-                        }, { quoted: msg });
-                    } catch {
-                        await sock.sendMessage(chatId, {
-                            document: buf,
-                            mimetype: 'video/mp4',
-                            fileName: 'HESHAN_OFC_TT_WM.mp4',
-                            caption
-                        }, { quoted: msg });
-                    }
+                    const buf = await downloadFirst(candidates);
+                    await sendVideo(sock, chatId, msg, buf, caption, 'HESHAN_OFC_TT_WM.mp4');
 
                 } else if (choice === '3') {
                     const audioUrl = fresh.audio || fresh.noWatermark || fresh.watermark;
@@ -253,7 +248,7 @@ function attachReplyListener(sock) {
                     const audioBuf = await downloadBuffer(audioUrl);
                     await sock.sendMessage(chatId, {
                         audio: audioBuf,
-                        mimetype: 'audio/mp4',
+                        mimetype: 'audio/mpeg',
                         fileName: 'HESHAN_OFC_TT_AUDIO.mp3'
                     }, { quoted: msg });
                 }
