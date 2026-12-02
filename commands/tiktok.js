@@ -1,5 +1,3 @@
-const axios = require('axios');
-
 const TT_PATTERNS = [
     /https?:\/\/(?:www\.)?tiktok\.com\//i,
     /https?:\/\/(?:vm\.)?tiktok\.com\//i,
@@ -44,10 +42,9 @@ module.exports = {
         });
 
         try {
-            const { data } = await axios.get('https://www.tikwm.com/api/', {
-                params: { url, hd: 1 },
-                timeout: 20000
-            });
+            const apiUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(url)}&hd=1`;
+            const response = await fetch(apiUrl);
+            const data = await response.json();
 
             if (data?.code !== 0 || !data?.data) {
                 throw new Error('Could not fetch TikTok media');
