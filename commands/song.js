@@ -1,5 +1,5 @@
 const yts = require('yt-search');
-const ytdl = require('@distube/ytdl-core');
+const axios = require('axios');
 
 module.exports = {
     name: 'song',
@@ -32,21 +32,26 @@ module.exports = {
                 caption: infoText
             }, { quoted: msg });
 
-            const stream = ytdl(video.url, { filter: 'audioonly', quality: 'highestaudio' });
-            const chunks = [];
-            for await (const chunk of stream) chunks.push(chunk);
-            const buffer = Buffer.concat(chunks);
+            // Fast & reliable YT-to-MP3 API
+            const apiRes = await axios.get(`https://api.siputzx.my.id/api/d/ytmp3?url=${encodeURIComponent(video.url)}`, {
+                timeout: 25000
+            });
+
+            const dlUrl = apiRes.data?.data?.dl;
+            if (!dlUrl) throw new Error('Audio download link unavailable');
 
             await sock.sendMessage(msg.key.remoteJid, {
-                audio: buffer,
+                audio: { url: dlUrl },
                 mimetype: 'audio/mp4',
                 fileName: `${video.title}.mp3`
             }, { quoted: msg });
 
             await sock.sendMessage(msg.key.remoteJid, { react: { text: '✅', key: msg.key } });
         } catch (err) {
-            console.error('[song]', err);
-            await sock.sendMessage(msg.key.remoteJid, { text: '❌ Failed to download audio. Try another song.' }, { quoted: msg });
+            console.error('[song]', err.message);
+            await sock.sendMessage(msg.key.remoteJid, {
+                text: `❌ Song download failed: ${err.message}`
+            }, { quoted: msg });
         }
     }
 };
