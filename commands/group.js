@@ -2,6 +2,8 @@ const { updateGroup, getGroup } = require('../lib/database');
 const { jidNum } = require('../lib/utils');
 
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
+const WELCOME_IMG = 'https://files.catbox.moe/ty0qt9.jpg';
+const GOODBYE_IMG = 'https://files.catbox.moe/ehx8hb.jpg';
 const attachedSockets = new WeakSet();
 
 function resolveTarget(msg, args) {
@@ -34,12 +36,6 @@ function attachGroupEvents(sock) {
                 const num = jidNum(jid);
 
                 if (ev.action === 'add' && g.welcome) {
-                    let pp = null;
-                    try { pp = await sock.profilePictureUrl(jid, 'image'); } catch {}
-                    if (!pp) {
-                        try { pp = await sock.profilePictureUrl(ev.id, 'image'); } catch {}
-                    }
-
                     const welcomeText =
                         `╭━━━〔 🎉 *WELCOME TO GROUP* 〕━━━╮\n` +
                         `┃\n` +
@@ -52,15 +48,16 @@ function attachGroupEvents(sock) {
                         `${meta.desc ? `\n📜 *Group Rules / Info:*\n${meta.desc}\n` : ''}\n` +
                         `${FOOTER}`;
 
-                    if (pp) {
-                        await sock.sendMessage(ev.id, { image: { url: pp }, caption: welcomeText, mentions: [jid] });
-                    } else {
+                    try {
+                        await sock.sendMessage(ev.id, {
+                            image: { url: WELCOME_IMG },
+                            caption: welcomeText,
+                            mentions: [jid]
+                        });
+                    } catch {
                         await sock.sendMessage(ev.id, { text: welcomeText, mentions: [jid] });
                     }
                 } else if (ev.action === 'remove' && g.goodbye) {
-                    let pp = null;
-                    try { pp = await sock.profilePictureUrl(jid, 'image'); } catch {}
-
                     const goodbyeText =
                         `╭━━━〔 👋 *MEMBER LEFT* 〕━━━╮\n` +
                         `┃\n` +
@@ -72,9 +69,13 @@ function attachGroupEvents(sock) {
                         `╰━━━━━━━━━━━━━━━━━━━━╯\n\n` +
                         `See you around, @${num}!\n\n${FOOTER}`;
 
-                    if (pp) {
-                        await sock.sendMessage(ev.id, { image: { url: pp }, caption: goodbyeText, mentions: [jid] });
-                    } else {
+                    try {
+                        await sock.sendMessage(ev.id, {
+                            image: { url: GOODBYE_IMG },
+                            caption: goodbyeText,
+                            mentions: [jid]
+                        });
+                    } catch {
                         await sock.sendMessage(ev.id, { text: goodbyeText, mentions: [jid] });
                     }
                 }
