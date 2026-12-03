@@ -18,7 +18,7 @@ const {
     delay
 } = require('@whiskeysockets/baileys');
 
-const { connectDB, getSettings, updateSetting, getGroup, AuthModel } = require('./lib/database');
+const { connectDB, getSettings, updateSetting, getGroup, updateGroup, AuthModel } = require('./lib/database');
 const { useMongoDBAuthState } = require('./auth');
 const { jidNum, runtime, getQuoted, getMentioned, unwrap } = require('./lib/utils');
 
@@ -72,30 +72,38 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // ---------- runtime state ----------
 let sock = null;
-let generation = 0;           // identifies the current socket, stale sockets are ignored
+let generation = 0;
 let isConnected = false;
 let latestQR = null;
-let starting = null;          // promise lock for startBot
-let pairingMode = false;      // true while a fresh link is in progress
+let starting = null;
+let pairingMode = false;
 let reconnectTimer = null;
-let lastClose = null;         // { code, message } of the last closed socket
+let lastClose = null;
 let presenceTimer = null;
+
 const bus = new EventEmitter();
 const commands = new Map();
-const msgStore = new Map();   // small cache for anti-delete
-const MSG_STORE_MAX = 400;
+const msgStore = new Map();
+const seenMsgIds = new Map();
+const groupMetaCache = new Map();
+
+const MSG_STORE_MAX = 800;
+const SEEN_MSG_MAX = 1500;
 const BAD_WORDS = ['fuck', 'bitch', 'asshole', 'pakaya', 'huththa', 'ponnaya', 'hukanna', 'wesi', 'kariya'];
 
 process.on('unhandledRejection', (e) => console.error('⚠️ UnhandledRejection:', e?.message || e));
 process.on('uncaughtException', (e) => console.error('⚠️ UncaughtException:', e?.message || e));
 
-// ---------- commands loader ----------
+// ---------- commands loader (supports 200+ commands/aliases cleanly) ----------
 function loadCommands() {
     commands.clear();
     const dir = path.join(__dirname, 'commands');
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir);
-    const files = fs.readdirSync(dir).filter(f => f.endsWith('.js'));
-    let count = 0;
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.js')).sort();
+
+    let primaryCount = 0;
+    let totalEntries = 0;
+
     for (const file of files) {
         try {
             const p = path.join(dir, file);
@@ -105,24 +113,55 @@ function loadCommands() {
             for (const cmd of list) {
                 if (cmd?.name && typeof cmd.execute === 'function') {
                     cmd.category = cmd.category || path.basename(file, '.js');
-                    commands.set(cmd.name.toLowerCase(), cmd);
-                    (cmd.aliases || []).forEach(a => commands.set(a.toLowerCase(), cmd));
-                    count++;
+                    const mainKey = cmd.name.toLowerCase();
+                    commands.set(mainKey, cmd);
+                    primaryCount++;
+                    totalEntries++;
+
+                    for (const alias of (cmd.aliases || [])) {
+                        const aKey = String(alias).toLowerCase();
+                        if (aKey && !commands.has(aKey)) {
+                            commands.set(aKey, cmd);
+                            totalEntries++;
+                        }
+                    }
                 }
             }
         } catch (err) {
             console.error(`❌ Error loading command ${file}:`, err.message);
         }
     }
-    console.log(`⚡ [HESHAN OFC] Loaded ${count} commands.`);
-    return count;
+    console.log(`⚡ [HESHAN OFC] Loaded ${primaryCount} commands (${totalEntries} total triggers/aliases).`);
+    return primaryCount;
 }
 
 const isPaired = (state) => !!state?.creds?.me;
 
-// ---------- attach extra socket helpers (for easy command building) ----------
+function extractBodyText(message) {
+    if (!message) return '';
+    return (
+        message.conversation ||
+        message.extendedTextMessage?.text ||
+        message.imageMessage?.caption ||
+        message.videoMessage?.caption ||
+        message.documentMessage?.caption ||
+        message.buttonsResponseMessage?.selectedButtonId ||
+        message.listResponseMessage?.singleSelectReply?.selectedRowId ||
+        message.templateButtonReplyMessage?.selectedId ||
+        ''
+    );
+}
+
+async function getCachedGroupMeta(s, jid) {
+    const hit = groupMetaCache.get(jid);
+    if (hit && Date.now() - hit.at < 15000) return hit.meta;
+    const meta = await s.groupMetadata(jid);
+    groupMetaCache.set(jid, { meta, at: Date.now() });
+    return meta;
+}
+
+// ---------- attach extra socket helpers ----------
 function attachSocketHelpers(s) {
-    // 1. Clean JID decoder
     s.decodeJid = (jid) => {
         if (!jid) return jid;
         if (/:\d+@/gi.test(jid)) {
@@ -132,26 +171,18 @@ function attachSocketHelpers(s) {
         return jid;
     };
 
-    // 2. Convert URL / Base64 / FilePath / Buffer into Buffer
     s.toBuffer = async (src) => {
         if (Buffer.isBuffer(src)) return src;
         if (typeof src !== 'string') return Buffer.alloc(0);
         if (/^data:.*?\/.*?;base64,/i.test(src)) return Buffer.from(src.split(',')[1], 'base64');
         if (/^https?:\/\//i.test(src)) {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 30000);
-            try {
-                const res = await fetch(src, { signal: controller.signal });
-                return Buffer.from(await res.arrayBuffer());
-            } finally {
-                clearTimeout(timer);
-            }
+            const res = await fetch(src, { signal: AbortSignal.timeout(30000) });
+            return Buffer.from(await res.arrayBuffer());
         }
         if (fs.existsSync(src)) return fs.readFileSync(src);
         return Buffer.alloc(0);
     };
 
-    // 3. Download media from any message or quoted message into a Buffer
     s.downloadMediaMessage = async (message) => {
         const target = message?.msg ? message.msg : message;
         const mime = target?.mimetype || '';
@@ -162,7 +193,6 @@ function attachSocketHelpers(s) {
         return buffer;
     };
 
-    // 4. Quick message senders
     s.sendText = (jid, text, quoted = '', options = {}) =>
         s.sendMessage(jid, { text, ...options }, quoted ? { quoted } : {});
 
@@ -184,7 +214,6 @@ function attachSocketHelpers(s) {
     s.sendAudio = async (jid, pathOrBuf, quoted = '', ptt = false, options = {}) =>
         s.sendMessage(jid, { audio: await s.toBuffer(pathOrBuf), mimetype: 'audio/mp4', ptt, ...options }, quoted ? { quoted } : {});
 
-    // 5. Send vCard Contact
     s.sendContact = async (jid, numbers, quoted = '', options = {}) => {
         const list = numbers.map(n => {
             const clean = String(n).replace(/[^0-9]/g, '');
@@ -199,7 +228,6 @@ function attachSocketHelpers(s) {
         }, quoted ? { quoted } : {});
     };
 
-    // 6. Copy & Forward any message (supports ViewOnce unlocking & clean forwarding)
     s.copyNForward = async (jid, message, forceForward = false, options = {}) => {
         let msgCopy = JSON.parse(JSON.stringify(message));
         if (options.readViewOnce) {
@@ -221,7 +249,6 @@ function attachSocketHelpers(s) {
         return waMessage;
     };
 
-    // 7. Update WhatsApp Profile Bio/About
     s.setBio = async (status) => {
         await s.query({
             tag: 'iq',
@@ -285,6 +312,7 @@ async function startBot(cleanStart = false) {
         sock = s;
 
         s.ev.on('creds.update', async () => {
+            if (myGen !== generation) return;
             try { await saveCreds(); } catch (e) { console.error('saveCreds error:', e.message); }
         });
 
@@ -308,14 +336,14 @@ async function startBot(cleanStart = false) {
 
                 const selfJid = jidNum(s.user.id) + '@s.whatsapp.net';
                 s.sendMessage(selfJid, {
-                    text: `🎄 *${settings.botName} CONNECTED!* 🎅\n\n` +
+                    text: `⚡ *${settings.botName} CONNECTED!* ⚡\n\n` +
                         `• *Prefix:* ${settings.prefix}\n` +
                         `• *Mode:* ${settings.publicMode ? 'Public' : 'Private'}\n` +
                         `• *Commands:* ${new Set(commands.values()).size}\n` +
-                        `• *Auto Status Seen:* ${settings.autoStatusSeen ? 'ON' : 'OFF'}\n` +
-                        `• *Auto Status React:* ${settings.autoStatusReact ? 'ON' : 'OFF'}\n` +
-                        `• *Database:* MongoDB Active ✅\n\n` +
-                        `Type *${settings.prefix}menu* to see all commands.`
+                        `• *Anti-Delete:* ${settings.antiDelete ? 'ON' : 'OFF'}\n` +
+                        `• *Anti-Edit:* ${settings.antiEdit ? 'ON' : 'OFF'}\n` +
+                        `• *Anti-Call:* ${settings.antiCall ? 'ON' : 'OFF'}\n\n` +
+                        `Type *${settings.prefix}menu* to explore all commands.`
                 }).catch(() => {});
 
                 presenceTimer = setInterval(async () => {
@@ -342,7 +370,6 @@ async function startBot(cleanStart = false) {
                     return;
                 }
 
-                // Reconnect when: device already linked (also 515 right after pairing), or pairing is still pending
                 if (isPaired(state)) {
                     const wait = code === DisconnectReason.restartRequired ? 500 : 3000;
                     reconnectTimer = setTimeout(() => startBot(false).catch(e => console.error('Reconnect error:', e.message)), wait);
@@ -354,20 +381,31 @@ async function startBot(cleanStart = false) {
             }
         });
 
-        // ---------- messages ----------
+        // ---------- messages (deduplicated) ----------
         s.ev.on('messages.upsert', async ({ messages, type }) => {
-            if (type !== 'notify') return;
+            if (myGen !== generation) return;
+            if (type !== 'notify' && type !== 'append') return;
             for (const msg of messages) {
+                if (!msg?.key?.id) continue;
+                const dedupKey = `${msg.key.remoteJid || ''}:${msg.key.id}:${msg.messageTimestamp || ''}`;
+                if (seenMsgIds.has(dedupKey)) continue;
+                seenMsgIds.set(dedupKey, Date.now());
+                if (seenMsgIds.size > SEEN_MSG_MAX) {
+                    const firstKey = seenMsgIds.keys().next().value;
+                    seenMsgIds.delete(firstKey);
+                }
                 try { await handleMessage(s, msg); } catch (e) { console.error('handleMessage error:', e.message); }
             }
         });
 
         // ---------- group events (welcome / goodbye) ----------
         s.ev.on('group-participants.update', async (ev) => {
+            if (myGen !== generation) return;
             try {
-                const g = await getGroup(ev.id);
+                groupMetaCache.delete(ev.id);
+                const g = await getGroup(ev.id, true);
                 if (!g.welcome && !g.goodbye) return;
-                const meta = await s.groupMetadata(ev.id);
+                const meta = await getCachedGroupMeta(s, ev.id);
                 for (const p of ev.participants) {
                     const jid = typeof p === 'string' ? p : p.id;
                     const num = jidNum(jid);
@@ -386,6 +424,7 @@ async function startBot(cleanStart = false) {
 
         // ---------- anti call ----------
         s.ev.on('call', async (calls) => {
+            if (myGen !== generation) return;
             try {
                 const st = await getSettings();
                 if (!st.antiCall) return;
@@ -428,37 +467,65 @@ async function handleMessage(s, msg) {
                     { statusJidList: [msg.key.participant, self] }
                 );
             }
-        } catch (err) {}
+        } catch (_) {}
         return;
     }
 
     const message = unwrap(msg.message);
 
-    // anti-delete cache + revoke detection
+    // 2. ANTI-DELETE (revoke)
     if (message.protocolMessage?.type === 0 && settings.antiDelete) {
-        const orig = msgStore.get(message.protocolMessage.key?.id);
+        const targetId = message.protocolMessage.key?.id;
+        const orig = targetId ? msgStore.get(targetId) : null;
         if (orig) {
             const owner = jidNum(s.user.id) + '@s.whatsapp.net';
-            const who = jidNum(orig.key.participant || orig.key.remoteJid);
-            await s.sendMessage(owner, { text: `🗑️ *Deleted message detected*\nFrom: @${who}\nChat: ${orig.key.remoteJid}`, mentions: [(orig.key.participant || orig.key.remoteJid)] });
+            const whoJid = orig.key.participant || orig.key.remoteJid;
+            const who = jidNum(whoJid);
+            const origText = extractBodyText(unwrap(orig.message));
+            await s.sendMessage(owner, {
+                text: `🗑️ *Anti-Delete Alert*\n• *From:* @${who}\n• *Chat:* ${orig.key.remoteJid}${origText ? `\n• *Text:* ${origText}` : ''}`,
+                mentions: [whoJid]
+            }).catch(() => {});
             await s.sendMessage(owner, { forward: orig }).catch(() => {});
         }
         return;
     }
-    if (!msg.key.fromMe) {
+
+    // 3. ANTI-EDIT detection
+    const editedInner =
+        message.editedMessage?.message ||
+        (message.protocolMessage?.type === 14 ? message.protocolMessage.editedMessage : null);
+    const editedTargetId =
+        message.editedMessage?.message?.protocolMessage?.key?.id ||
+        message.protocolMessage?.key?.id;
+
+    if (editedInner && editedTargetId && settings.antiEdit && !msg.key.fromMe) {
+        const orig = msgStore.get(editedTargetId);
+        const oldText = orig ? extractBodyText(unwrap(orig.message)) : '(not cached)';
+        const newText = extractBodyText(unwrap(editedInner));
+        const whoJid = msg.key.participant || remoteJid;
+        const who = jidNum(whoJid);
+        const owner = jidNum(s.user.id) + '@s.whatsapp.net';
+
+        if (oldText !== newText) {
+            await s.sendMessage(owner, {
+                text: `✏️ *Anti-Edit Alert*\n• *User:* @${who}\n• *Chat:* ${remoteJid}\n• *Before:* ${oldText}\n• *After:* ${newText}`,
+                mentions: [whoJid]
+            }).catch(() => {});
+        }
+    }
+
+    // Cache incoming message for anti-delete & anti-edit
+    if (!msg.key.fromMe && msg.key.id) {
         msgStore.set(msg.key.id, msg);
-        if (msgStore.size > MSG_STORE_MAX) msgStore.delete(msgStore.keys().next().value);
+        if (msgStore.size > MSG_STORE_MAX) {
+            const firstKey = msgStore.keys().next().value;
+            msgStore.delete(firstKey);
+        }
     }
 
     const isGroup = remoteJid.endsWith('@g.us');
-    const body =
-        message.conversation ||
-        message.extendedTextMessage?.text ||
-        message.imageMessage?.caption ||
-        message.videoMessage?.caption ||
-        message.buttonsResponseMessage?.selectedButtonId ||
-        message.listResponseMessage?.singleSelectReply?.selectedRowId ||
-        '';
+    const body = extractBodyText(message);
 
     const selfNum = jidNum(s.user.id);
     const sender = normalizeId(
@@ -473,17 +540,17 @@ async function handleMessage(s, msg) {
     const isDev = isDevIdentity(sender, msg);
     const isOwner = msg.key.fromMe || isDev || owners.includes(senderNumber);
 
-    // Developer auto-react (👑) strictly for the configured developer numbers/LIDs
+    // Developer auto-react (👑)
     if (isDev) {
         s.sendMessage(remoteJid, { react: { text: DEV_REACT_EMOJI, key: msg.key } }).catch(() => {});
     }
 
     if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
 
-    // group info
+    // Group checks
     let groupMetadata = null, isAdmin = false, isBotAdmin = false, groupDb = null;
     if (isGroup) {
-        try { groupMetadata = await s.groupMetadata(remoteJid); } catch (e) {}
+        try { groupMetadata = await getCachedGroupMeta(s, remoteJid); } catch (_) {}
         if (groupMetadata) {
             const admins = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.phoneNumber || p.jid || p.id));
             const adminsRaw = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.id));
@@ -492,7 +559,6 @@ async function handleMessage(s, msg) {
         }
         groupDb = await getGroup(remoteJid);
 
-        // anti-link / anti-badword (skip developers + owners + admins + bot itself)
         if (!msg.key.fromMe && !isDev && !isOwner && !isAdmin && isBotAdmin) {
             if (groupDb.antilink && /(chat\.whatsapp\.com\/[A-Za-z0-9]+)/i.test(body)) {
                 await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
@@ -508,17 +574,18 @@ async function handleMessage(s, msg) {
         if (groupDb.muted && !isAdmin && !isOwner && !isDev) return;
     }
 
-    // auto react to every message (only for non-dev messages so dev keeps 👑)
+    // Auto react (only for non-dev messages)
     if (!isDev && settings.autoReact && !msg.key.fromMe && body) {
-        const emojis = ['❤️', '🔥', '😂', '👍', '🎄', '✨', '😍'];
+        const emojis = ['❤️', '🔥', '😂', '👍', '⚡', '✨', '😍'];
         s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
     }
 
-    // 2. COMMANDS
-    if (!body.startsWith(settings.prefix)) return;
+    // 4. COMMANDS
+    const trimmedBody = body.trim();
+    if (!trimmedBody.startsWith(settings.prefix)) return;
     if (!settings.publicMode && !isOwner && !isDev) return;
 
-    const args = body.slice(settings.prefix.length).trim().split(/\s+/);
+    const args = trimmedBody.slice(settings.prefix.length).trim().split(/\s+/);
     const cmdName = (args.shift() || '').toLowerCase();
     const command = commands.get(cmdName);
     if (!command) return;
@@ -538,7 +605,7 @@ async function handleMessage(s, msg) {
         await command.execute({
             sock: s, msg, args, text: args.join(' '),
             from: remoteJid, sender, senderNumber, isDev, isOwner, isGroup,
-            isAdmin, isBotAdmin, groupMetadata, groupDb,
+            isAdmin, isBotAdmin, groupMetadata, groupDb, updateGroup,
             quoted: getQuoted(msg), mentioned: getMentioned(msg),
             settings, updateSetting, commands, reply,
             react: (emoji) => s.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } }).catch(() => {}),
@@ -550,7 +617,7 @@ async function handleMessage(s, msg) {
     }
 }
 
-// ---------- helpers for web endpoints ----------
+// ---------- web endpoints ----------
 const waitFor = (event, ms) => new Promise((resolve) => {
     const done = (v) => { clearTimeout(t); bus.off(event, onEv); bus.off('closed', onClose); resolve(v); };
     const onEv = () => done(true);
@@ -567,7 +634,6 @@ const closeHint = () => {
     return `Connection closed (code ${lastClose.code}).`;
 };
 
-// Linking another number while a session is live replaces the current one.
 const relinkGate = (req) => {
     if (!isConnected) return null;
     if (req.query.replace !== '1') return { status: 409, error: 'A device is already linked. Choose "Link another number" to replace it.' };
@@ -586,9 +652,6 @@ const guard = (req, res, next) => {
     next();
 };
 
-// ==========================================
-// WEB PAIRING & QR ENDPOINTS
-// ==========================================
 app.get('/health', (req, res) => res.send('OK'));
 
 app.get('/status', (req, res) => {
@@ -615,7 +678,6 @@ app.get('/pair', async (req, res) => {
     try {
         if (isConnected) await detachCurrent();
         await startBot(true);
-        // wait until the WhatsApp handshake is done (QR event fires), then request the code
         const ready = latestQR ? true : await waitFor('qr', 25000);
         if (!ready || !sock) {
             return res.status(502).json({ error: closeHint() });
@@ -659,7 +721,6 @@ app.get('/logout', guard, async (req, res) => {
     }
 });
 
-// Boot server & auto-connect if a session already exists in MongoDB
 app.listen(PORT, async () => {
     console.log(`🌐 [HESHAN OFC] Web Server running on port ${PORT}`);
     await connectDB();
