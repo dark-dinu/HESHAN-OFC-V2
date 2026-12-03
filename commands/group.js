@@ -1,258 +1,237 @@
-const { updateGroup, getGroup } = require('../lib/database');
-const { jidNum } = require('../lib/utils');
+const { jidNum, getTarget } = require('../lib/utils');
 
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
-const WELCOME_IMG = 'https://files.catbox.moe/ty0qt9.jpg';
-const GOODBYE_IMG = 'https://files.catbox.moe/ehx8hb.jpg';
-const attachedSockets = new WeakSet();
 
-function resolveTarget(msg, args) {
-    const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-    if (mentioned) return mentioned;
+const kickCmd = {
+    name: 'kick',
+    aliases: ['remove', 'ban', 'gkick', 'out', 'bye'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Remove a member from group',
+    async execute({ sock, msg, args, from, reply }) {
+        const target = getTarget(msg, args);
+        if (!target) return reply(`❌ Reply, mention, or give number to kick.\n\n${FOOTER}`);
+        await sock.groupParticipantsUpdate(from, [target], 'remove');
+        await reply(`✅ Removed @${jidNum(target)} from group.\n\n${FOOTER}`, { mentions: [target] });
+    }
+};
 
-    const quotedSender = msg.message?.extendedTextMessage?.contextInfo?.participant;
-    if (quotedSender) return quotedSender;
+const addCmd = {
+    name: 'add',
+    aliases: ['invite', 'gadd', 'joinuser'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Add a member to group',
+    async execute({ sock, msg, args, from, reply }) {
+        const num = (args.join('').match(/\d{7,15}/) || [])[0];
+        if (!num) return reply(`❌ Provide phone number with country code.\n\n${FOOTER}`);
+        const jid = `${num}@s.whatsapp.net`;
+        await sock.groupParticipantsUpdate(from, [jid], 'add');
+        await reply(`✅ Added @${num} to group.\n\n${FOOTER}`, { mentions: [jid] });
+    }
+};
 
-    const rawNum = (args.find(a => /\d{7,15}/.test(a)) || '').replace(/[^0-9]/g, '');
-    if (rawNum) return `${rawNum}@s.whatsapp.net`;
+const promoteCmd = {
+    name: 'promote',
+    aliases: ['admin', 'makeadmin', 'up'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Promote member to admin',
+    async execute({ sock, msg, args, from, reply }) {
+        const target = getTarget(msg, args);
+        if (!target) return reply(`❌ Reply or mention a user to promote.\n\n${FOOTER}`);
+        await sock.groupParticipantsUpdate(from, [target], 'promote');
+        await reply(`👑 Promoted @${jidNum(target)} to Admin.\n\n${FOOTER}`, { mentions: [target] });
+    }
+};
 
-    return null;
-}
+const demoteCmd = {
+    name: 'demote',
+    aliases: ['unadmin', 'removeadmin', 'down'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Demote admin to member',
+    async execute({ sock, msg, args, from, reply }) {
+        const target = getTarget(msg, args);
+        if (!target) return reply(`❌ Reply or mention an admin to demote.\n\n${FOOTER}`);
+        await sock.groupParticipantsUpdate(from, [target], 'demote');
+        await reply(`⬇️ Demoted @${jidNum(target)} from Admin.\n\n${FOOTER}`, { mentions: [target] });
+    }
+};
 
-function attachGroupEvents(sock) {
-    if (!sock?.ev || attachedSockets.has(sock)) return;
-    attachedSockets.add(sock);
+const muteCmd = {
+    name: 'mute',
+    aliases: ['close', 'lock', 'gmute'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Allow only admins to send messages',
+    async execute({ sock, from, updateGroup, reply }) {
+        await sock.groupSettingUpdate(from, 'announcement');
+        await updateGroup(from, { muted: true });
+        await reply(`🔇 Group muted (Admins only).\n\n${FOOTER}`);
+    }
+};
 
-    sock.ev.on('group-participants.update', async (ev) => {
-        try {
-            const g = await getGroup(ev.id);
-            if (!g.welcome && !g.goodbye) return;
+const unmuteCmd = {
+    name: 'unmute',
+    aliases: ['open', 'unlock', 'gunmute'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Allow all members to send messages',
+    async execute({ sock, from, updateGroup, reply }) {
+        await sock.groupSettingUpdate(from, 'not_announcement');
+        await updateGroup(from, { muted: false });
+        await reply(`🔊 Group unmuted (All members can chat).\n\n${FOOTER}`);
+    }
+};
 
-            const meta = await sock.groupMetadata(ev.id);
-            const timeNow = new Date().toLocaleString('en-LK', { timeZone: 'Asia/Colombo' });
+const tagallCmd = {
+    name: 'tagall',
+    aliases: ['everyone', 'all', 'mentionall'],
+    groupOnly: true,
+    adminOnly: true,
+    category: 'group',
+    description: 'Mention all group members',
+    async execute({ sock, from, text, groupMetadata }) {
+        const meta = groupMetadata || await sock.groupMetadata(from);
+        const members = meta.participants.map(p => p.id);
+        const list = members.map((id, i) => `${i + 1}. @${jidNum(id)}`).join('\n');
+        await sock.sendMessage(from, {
+            text: `📣 *GROUP ANNOUNCEMENT*\n${text ? `💬 *Message:* ${text}\n` : ''}\n${list}\n\n${FOOTER}`,
+            mentions: members
+        });
+    }
+};
 
-            for (const p of ev.participants) {
-                const jid = typeof p === 'string' ? p : (p.phoneNumber || p.jid || p.id);
-                const num = jidNum(jid);
+const hidetagCmd = {
+    name: 'hidetag',
+    aliases: ['htag', 'silenttag', 'notag'],
+    groupOnly: true,
+    adminOnly: true,
+    category: 'group',
+    description: 'Send hidden mention to all group members',
+    async execute({ sock, from, text, groupMetadata }) {
+        const meta = groupMetadata || await sock.groupMetadata(from);
+        const members = meta.participants.map(p => p.id);
+        await sock.sendMessage(from, {
+            text: text || `📢 Attention everyone!\n\n${FOOTER}`,
+            mentions: members
+        });
+    }
+};
 
-                if (ev.action === 'add' && g.welcome) {
-                    const welcomeText =
-                        `╭━━━〔 🎉 *WELCOME TO GROUP* 〕━━━╮\n` +
-                        `┃\n` +
-                        `┃ 👋 *Member:* @${num}\n` +
-                        `┃ 🏷️ *Group:* ${meta.subject}\n` +
-                        `┃ 👥 *Members:* ${meta.participants.length}\n` +
-                        `┃ 🕒 *Time:* ${timeNow}\n` +
-                        `┃\n` +
-                        `╰━━━━━━━━━━━━━━━━━━━━━━╯\n` +
-                        `${meta.desc ? `\n📜 *Group Rules / Info:*\n${meta.desc}\n` : ''}\n` +
-                        `${FOOTER}`;
+const warnCmd = {
+    name: 'warn',
+    aliases: ['alert', 'strike'],
+    groupOnly: true,
+    adminOnly: true,
+    botAdmin: true,
+    category: 'group',
+    description: 'Warn a member (3 warns = kick)',
+    async execute({ sock, msg, args, from, text, groupDb, updateGroup, reply }) {
+        const target = getTarget(msg, args);
+        if (!target) return reply(`❌ Reply or mention a user to warn.\n\n${FOOTER}`);
+        const warnsMap = new Map(Object.entries(groupDb?.warns ? Object.fromEntries(groupDb.warns) : {}));
+        const cur = (warnsMap.get(target) || 0) + 1;
+        warnsMap.set(target, cur);
+        await updateGroup(from, { warns: Object.fromEntries(warnsMap) });
 
-                    try {
-                        await sock.sendMessage(ev.id, {
-                            image: { url: WELCOME_IMG },
-                            caption: welcomeText,
-                            mentions: [jid]
-                        });
-                    } catch {
-                        await sock.sendMessage(ev.id, { text: welcomeText, mentions: [jid] });
-                    }
-                } else if (ev.action === 'remove' && g.goodbye) {
-                    const goodbyeText =
-                        `╭━━━〔 👋 *MEMBER LEFT* 〕━━━╮\n` +
-                        `┃\n` +
-                        `┃ 🚶 *Member:* @${num}\n` +
-                        `┃ 🏷️ *Group:* ${meta.subject}\n` +
-                        `┃ 👥 *Remaining:* ${meta.participants.length}\n` +
-                        `┃ 🕒 *Time:* ${timeNow}\n` +
-                        `┃\n` +
-                        `╰━━━━━━━━━━━━━━━━━━━━╯\n\n` +
-                        `See you around, @${num}!\n\n${FOOTER}`;
-
-                    try {
-                        await sock.sendMessage(ev.id, {
-                            image: { url: GOODBYE_IMG },
-                            caption: goodbyeText,
-                            mentions: [jid]
-                        });
-                    } catch {
-                        await sock.sendMessage(ev.id, { text: goodbyeText, mentions: [jid] });
-                    }
-                }
-            }
-        } catch (e) {
-            console.error('[group-events]', e.message);
+        if (cur >= 3) {
+            warnsMap.delete(target);
+            await updateGroup(from, { warns: Object.fromEntries(warnsMap) });
+            await sock.groupParticipantsUpdate(from, [target], 'remove').catch(() => {});
+            return reply(`🚫 @${jidNum(target)} reached *3/3* warnings and was removed!\n\n${FOOTER}`, { mentions: [target] });
         }
-    });
-}
+        await reply(`⚠️ Warning *${cur}/3* for @${jidNum(target)}\n📝 *Reason:* ${text.replace(/@\d+/g, '').trim() || 'Rule violation'}\n\n${FOOTER}`, { mentions: [target] });
+    }
+};
+
+const unwarnCmd = {
+    name: 'unwarn',
+    aliases: ['clearwarn', 'resetwarn'],
+    groupOnly: true,
+    adminOnly: true,
+    category: 'group',
+    description: 'Reset user warnings',
+    async execute({ msg, args, groupDb, from, updateGroup, reply }) {
+        const target = getTarget(msg, args);
+        if (!target) return reply(`❌ Reply or mention a user to reset warnings.\n\n${FOOTER}`);
+        const warnsMap = new Map(Object.entries(groupDb?.warns ? Object.fromEntries(groupDb.warns) : {}));
+        warnsMap.delete(target);
+        await updateGroup(from, { warns: Object.fromEntries(warnsMap) });
+        await reply(`✅ Warnings cleared for @${jidNum(target)}.\n\n${FOOTER}`, { mentions: [target] });
+    }
+};
+
+const groupToggleCmd = {
+    name: 'antilink',
+    aliases: ['antibadword', 'welcome', 'goodbye'],
+    groupOnly: true,
+    adminOnly: true,
+    category: 'group',
+    description: 'Toggle group protection/welcome features',
+    async execute({ msg, args, from, groupDb, updateGroup, reply }) {
+        const rawCmd = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '')
+            .trim().slice(1).split(/\s+/)[0].toLowerCase();
+        const keyMap = {
+            antilink: 'antilink',
+            antibadword: 'antibadword',
+            welcome: 'welcome',
+            goodbye: 'goodbye'
+        };
+        const field = keyMap[rawCmd];
+        if (!field) return;
+
+        let val = !groupDb?.[field];
+        if (/^(on|true|1)$/i.test(args[0] || '')) val = true;
+        else if (/^(off|false|0)$/i.test(args[0] || '')) val = false;
+
+        await updateGroup(from, { [field]: val });
+        await reply(`✅ *${field.toUpperCase()}* is now *${val ? 'ON ✅' : 'OFF ❌'}*\n\n${FOOTER}`);
+    }
+};
+
+const ginfoCmd = {
+    name: 'ginfo',
+    aliases: ['groupinfo', 'gcinfo', 'link', 'glink'],
+    groupOnly: true,
+    category: 'group',
+    description: 'Show group info & invite link',
+    async execute({ sock, from, groupMetadata, isBotAdmin, reply }) {
+        const meta = groupMetadata || await sock.groupMetadata(from);
+        let invite = 'Bot needs admin for link';
+        if (isBotAdmin) {
+            try {
+                const code = await sock.groupInviteCode(from);
+                invite = `https://chat.whatsapp.com/${code}`;
+            } catch (_) {}
+        }
+        await reply(
+            `╭━━━〔 👥 *GROUP INFO* 〕━━━╮\n` +
+            `┃\n` +
+            `┃ 📌 *Name:* ${meta.subject}\n` +
+            `┃ 👤 *Members:* ${meta.participants.length}\n` +
+            `┃ 🔗 *Link:* ${invite}\n` +
+            `┃\n` +
+            `╰━━━━━━━━━━━━━━━━━━━━━╯\n\n${FOOTER}`
+        );
+    }
+};
 
 module.exports = [
-    {
-        name: 'group',
-        aliases: ['gc', 'g', 'welcome', 'goodbye', 'antilink', 'antibadword'],
-        description: 'Full group management & auto welcome/goodbye',
-        groupOnly: true,
-        adminOnly: true,
-        async execute({ sock, msg, args, from, isBotAdmin, groupMetadata, settings, reply, react }) {
-            attachGroupEvents(sock);
-
-            const rawCmd = (
-                msg.message?.conversation ||
-                msg.message?.extendedTextMessage?.text ||
-                ''
-            )
-                .slice(settings.prefix.length)
-                .trim()
-                .split(/\s+/)[0]
-                .toLowerCase();
-
-            let subCmd = (args[0] || '').toLowerCase();
-            let subVal = (args[1] || '').toLowerCase();
-
-            if (['welcome', 'goodbye', 'antilink', 'antibadword'].includes(rawCmd)) {
-                subVal = subCmd;
-                subCmd = rawCmd;
-            }
-
-            const toggleMap = {
-                welcome: 'welcome',
-                goodbye: 'goodbye',
-                antilink: 'antilink',
-                antibadword: 'antibadword'
-            };
-
-            if (toggleMap[subCmd]) {
-                const field = toggleMap[subCmd];
-                let nextState;
-                if (subVal === 'on' || subVal === 'enable' || subVal === '1') nextState = true;
-                else if (subVal === 'off' || subVal === 'disable' || subVal === '0') nextState = false;
-                else {
-                    return reply(
-                        `⚙️ *${subCmd.toUpperCase()} SETTING*\n\n` +
-                        `• *${settings.prefix}group ${subCmd} on*\n` +
-                        `• *${settings.prefix}group ${subCmd} off*\n\n${FOOTER}`
-                    );
-                }
-
-                await react('⚙️');
-                await updateGroup(from, { [field]: nextState });
-                return reply(
-                    `✅ *${subCmd.toUpperCase()}* is now *${nextState ? 'ON 🟢' : 'OFF 🔴'}* for *${groupMetadata.subject}*.\n\n${FOOTER}`
-                );
-            }
-
-            if (subCmd === 'open' || subCmd === 'unlock') {
-                if (!isBotAdmin) return reply(`❌ Make the bot a group admin first.\n\n${FOOTER}`);
-                await react('🔓');
-                await sock.groupSettingUpdate(from, 'not_announcement');
-                return reply(`🔓 *Group Opened!*\nAll members can now send messages.\n\n${FOOTER}`);
-            }
-
-            if (subCmd === 'close' || subCmd === 'lock') {
-                if (!isBotAdmin) return reply(`❌ Make the bot a group admin first.\n\n${FOOTER}`);
-                await react('🔒');
-                await sock.groupSettingUpdate(from, 'announcement');
-                return reply(`🔒 *Group Closed!*\nOnly admins can send messages now.\n\n${FOOTER}`);
-            }
-
-            if (subCmd === 'kick' || subCmd === 'remove') {
-                if (!isBotAdmin) return reply(`❌ Make the bot a group admin first.\n\n${FOOTER}`);
-                const target = resolveTarget(msg, args.slice(1));
-                if (!target) return reply(`❌ Tag a user or reply to their message to kick.\n\n${FOOTER}`);
-                await react('👢');
-                await sock.groupParticipantsUpdate(from, [target], 'remove');
-                return sock.sendMessage(from, {
-                    text: `👢 Removed @${jidNum(target)} from *${groupMetadata.subject}*.\n\n${FOOTER}`,
-                    mentions: [target]
-                }, { quoted: msg });
-            }
-
-            if (subCmd === 'add') {
-                if (!isBotAdmin) return reply(`❌ Make the bot a group admin first.\n\n${FOOTER}`);
-                const num = (args[1] || '').replace(/[^0-9]/g, '');
-                if (!num || num.length < 10) {
-                    return reply(`❌ Provide a valid number with country code.\nExample: *${settings.prefix}group add 94719845166*\n\n${FOOTER}`);
-                }
-                const targetJid = `${num}@s.whatsapp.net`;
-                await react('➕');
-                await sock.groupParticipantsUpdate(from, [targetJid], 'add');
-                return sock.sendMessage(from, {
-                    text: `➕ Added @${num} to *${groupMetadata.subject}*.\n\n${FOOTER}`,
-                    mentions: [targetJid]
-                }, { quoted: msg });
-            }
-
-            if (subCmd === 'promote') {
-                if (!isBotAdmin) return reply(`❌ Make the bot a group admin first.\n\n${FOOTER}`);
-                const target = resolveTarget(msg, args.slice(1));
-                if (!target) return reply(`❌ Tag a user or reply to their message to promote.\n\n${FOOTER}`);
-                await react('👑');
-                await sock.groupParticipantsUpdate(from, [target], 'promote');
-                return sock.sendMessage(from, {
-                    text: `👑 @${jidNum(target)} is now a Group Admin!\n\n${FOOTER}`,
-                    mentions: [target]
-                }, { quoted: msg });
-            }
-
-            if (subCmd === 'demote') {
-                if (!isBotAdmin) return reply(`❌ Make the bot a group admin first.\n\n${FOOTER}`);
-                const target = resolveTarget(msg, args.slice(1));
-                if (!target) return reply(`❌ Tag a user or reply to their message to demote.\n\n${FOOTER}`);
-                await react('📉');
-                await sock.groupParticipantsUpdate(from, [target], 'demote');
-                return sock.sendMessage(from, {
-                    text: `📉 @${jidNum(target)} is no longer a Group Admin.\n\n${FOOTER}`,
-                    mentions: [target]
-                }, { quoted: msg });
-            }
-
-            if (subCmd === 'tagall' || subCmd === 'everyone') {
-                await react('📢');
-                const members = groupMetadata.participants.map(p => p.phoneNumber || p.jid || p.id).filter(Boolean);
-                const note = args.slice(1).join(' ') || 'Attention everyone!';
-                let out = `╭━━━〔 📢 *GROUP MENTION* 〕━━━╮\n┃\n┃ 💬 *Message:* ${note}\n┃ 👥 *Total:* ${members.length}\n┃\n╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
-                for (const m of members) {
-                    out += `▸ @${jidNum(m)}\n`;
-                }
-                out += `\n${FOOTER}`;
-                return sock.sendMessage(from, { text: out, mentions: members }, { quoted: msg });
-            }
-
-            const p = settings.prefix;
-            return reply(
-                `╭━━━〔 🛡️ *${settings.botName} GROUP* 〕━━━╮\n` +
-                `┃\n` +
-                `┃ • *${p}group welcome on/off*\n` +
-                `┃ • *${p}group goodbye on/off*\n` +
-                `┃ • *${p}group antilink on/off*\n` +
-                `┃ • *${p}group antibadword on/off*\n` +
-                `┃ • *${p}group open / close*\n` +
-                `┃ • *${p}group kick @user*\n` +
-                `┃ • *${p}group add 947xxxxxxxx*\n` +
-                `┃ • *${p}group promote / demote @user*\n` +
-                `┃ • *${p}group tagall [text]*\n` +
-                `┃\n` +
-                `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n${FOOTER}`
-            );
-        }
-    },
-    {
-        name: 'tagall',
-        aliases: ['everyone'],
-        description: 'Mention all members in the group',
-        groupOnly: true,
-        adminOnly: true,
-        async execute({ sock, msg, text, groupMetadata, react }) {
-            attachGroupEvents(sock);
-            await react('📢');
-            const members = groupMetadata.participants.map(p => p.phoneNumber || p.jid || p.id).filter(Boolean);
-            const note = text || 'Attention everyone!';
-            let out = `╭━━━〔 📢 *GROUP MENTION* 〕━━━╮\n┃\n┃ 💬 *Message:* ${note}\n┃ 👥 *Total:* ${members.length}\n┃\n╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
-            for (const m of members) {
-                out += `▸ @${jidNum(m)}\n`;
-            }
-            out += `\n${FOOTER}`;
-            return sock.sendMessage(msg.key.remoteJid, { text: out, mentions: members }, { quoted: msg });
-        }
-    }
+    kickCmd, addCmd, promoteCmd, demoteCmd,
+    muteCmd, unmuteCmd, tagallCmd, hidetagCmd,
+    warnCmd, unwarnCmd, groupToggleCmd, ginfoCmd
 ];
