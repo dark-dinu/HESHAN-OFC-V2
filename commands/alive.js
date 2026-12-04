@@ -1,17 +1,42 @@
 const fs = require('fs');
 const path = require('path');
 
+// 👉 PUT YOUR CUSTOM ALIVE LOGO URL HERE (optional)
+const ALIVE_LOGO_URL = '';
+const DEFAULT_LOGO_URL = 'https://files.catbox.moe/k315x4.jpg';
+
 // ⚡ Memory (RAM) Caching for Instant Access
-const imagePath = path.join(__dirname, '..', 'logo.jpg');
 let cachedLogo = null;
 
-try {
-    if (fs.existsSync(imagePath)) {
-        cachedLogo = fs.readFileSync(imagePath);
+(function initLogoCache() {
+    if (ALIVE_LOGO_URL && /^https?:\/\//i.test(ALIVE_LOGO_URL)) {
+        cachedLogo = { url: ALIVE_LOGO_URL };
+        return;
     }
-} catch (_) {
-    cachedLogo = null;
-}
+
+    const candidates = [
+        path.join(__dirname, '..', 'logo.jpg'),
+        path.join(__dirname, '..', 'logo.png'),
+        path.join(process.cwd(), 'logo.jpg'),
+        path.join(process.cwd(), 'logo.png'),
+        path.join(process.cwd(), 'assets', 'logo.jpg'),
+        path.join(process.cwd(), 'assets', 'logo.png')
+    ];
+
+    for (const p of candidates) {
+        try {
+            if (fs.existsSync(p)) {
+                const buf = fs.readFileSync(p);
+                if (buf && buf.length > 0) {
+                    cachedLogo = buf;
+                    return;
+                }
+            }
+        } catch (_) {}
+    }
+
+    cachedLogo = { url: DEFAULT_LOGO_URL };
+})();
 
 // Supports both calling styles:
 // 1) execute({ sock, msg, args, isDev, isOwner, from, settings })
@@ -20,7 +45,7 @@ module.exports = {
     name: 'alive',
     aliases: ['bot', 'info', 'online'],
     category: 'main',
-    description: 'Show HESHAN OFC live alive card',
+    description: 'Show HESHAN OFC live alive card with logo',
     async execute(ctxOrSock, msgArg, argsArg, isDevArg, botNameArg) {
         const isObj = ctxOrSock && typeof ctxOrSock.sendMessage !== 'function';
         const sock = isObj ? ctxOrSock.sock : ctxOrSock;
@@ -62,15 +87,16 @@ module.exports = {
                 `> *❬Crafting the digital future, one line at a time.❭*\n\n` +
                 `*© ${BOT_NAME} 2026 𝐔𝐏𝐃𝐀𝐓𝐄 ❄️*`;
 
-            // Ultra-Fast Zero-Lag Dispatch
-            if (cachedLogo && cachedLogo.length > 0) {
+            // Ultra-Fast Zero-Lag Dispatch with Logo
+            try {
                 await sock.sendMessage(chatJid, {
                     image: cachedLogo,
                     caption: aliveText
                 }, quoteOption);
-            } else {
+            } catch (_) {
                 await sock.sendMessage(chatJid, {
-                    text: aliveText
+                    image: { url: DEFAULT_LOGO_URL },
+                    caption: aliveText
                 }, quoteOption);
             }
         } catch (err) {
