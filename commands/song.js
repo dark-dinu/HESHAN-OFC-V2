@@ -7,16 +7,17 @@ const ffmpegPath = require('ffmpeg-static');
 
 ffmpeg.setFfmpegPath(ffmpegPath);
 
-const API_KEY = 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
+// 👉 PUT YOUR CHAMA / YOUTUBE API KEY HERE
+const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
-const pendingSongs = new Map();
-const attachedSockets = new WeakSet();
 
-function extractDownloadUrl(payload) {
+const pendingByChat = new Map();
+const boundSockets = new WeakSet();
+
+function extractUrl(payload) {
     if (!payload) return null;
     if (typeof payload === 'string' && /^https?:\/\//i.test(payload)) return payload;
-
-    const candidates = [
+    const list = [
         payload?.result?.download_url,
         payload?.result?.downloadUrl,
         payload?.result?.url,
@@ -33,52 +34,47 @@ function extractDownloadUrl(payload) {
         payload?.url,
         payload?.dl
     ];
-
-    for (const c of candidates) {
-        if (typeof c === 'string' && /^https?:\/\//i.test(c)) return c;
-    }
-    return null;
+    return list.find(u => typeof u === 'string' && /^https?:\/\//i.test(u)) || null;
 }
 
 async function searchSong(query) {
-    const cleanQuery = String(query || '').trim();
-    const ytMatch = cleanQuery.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+    const clean = String(query || '').trim();
+    const ytMatch = clean.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
     if (ytMatch) {
         const vid = ytMatch[1];
         return {
             url: `https://www.youtube.com/watch?v=${vid}`,
-            title: cleanQuery,
+            title: clean,
             thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
             duration: 'N/A',
             author: 'YouTube'
         };
     }
 
-    const searchEndpoints = [
-        `https://api.chamindu.site/api/v1/youtube/search?q=${encodeURIComponent(cleanQuery)}&api_key=${API_KEY}`,
-        `https://api.siputzx.my.id/api/s/youtube?query=${encodeURIComponent(cleanQuery)}`,
-        `https://api.ryzendesu.vip/api/search/yt?query=${encodeURIComponent(cleanQuery)}`
+    const endpoints = [
+        `https://api.chamindu.site/api/v1/youtube/search?q=${encodeURIComponent(clean)}&api_key=${API_KEY}`,
+        `https://api.siputzx.my.id/api/s/youtube?query=${encodeURIComponent(clean)}`,
+        `https://api.ryzendesu.vip/api/search/yt?query=${encodeURIComponent(clean)}`
     ];
 
-    for (const endpoint of searchEndpoints) {
+    for (const ep of endpoints) {
         try {
-            const { data } = await axios.get(endpoint, { timeout: 15000 });
-            const list =
+            const { data } = await axios.get(ep, { timeout: 15000 });
+            const arr =
                 data?.result?.videos ||
                 data?.result?.results ||
                 (Array.isArray(data?.result) ? data.result : null) ||
                 data?.videos ||
                 (Array.isArray(data?.data) ? data.data : null) ||
                 [];
-
-            const first = list.find(item => item?.url || item?.videoId || item?.id);
+            const first = arr.find(x => x?.url || x?.videoId || x?.id);
             if (first) {
                 const url = first.url || `https://www.youtube.com/watch?v=${first.videoId || first.id}`;
-                const vidId = url.match(/(?:v=|\/)([A-Za-z0-9_-]{11})/)?.[1] || first.videoId || first.id;
+                const vid = url.match(/(?:v=|\/)([A-Za-z0-9_-]{11})/)?.[1] || first.videoId || first.id;
                 return {
                     url,
-                    title: first.title || cleanQuery,
-                    thumbnail: first.thumbnail || first.image || (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null),
+                    title: first.title || clean,
+                    thumbnail: first.thumbnail || first.image || (vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : null),
                     duration: first.duration || first.timestamp || 'N/A',
                     author: first.author?.name || first.channel?.name || first.channel || 'YouTube'
                 };
@@ -89,51 +85,19 @@ async function searchSong(query) {
     throw new Error('No song results found from search APIs');
 }
 
-function convertToPTT(inputBuffer) {
-    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const tmpIn = path.join(os.tmpdir(), `h_in_${stamp}.mp3`);
-    const tmpOut = path.join(os.tmpdir(), `h_out_${stamp}.ogg`);
-
-    return new Promise((resolve, reject) => {
-        fs.writeFileSync(tmpIn, inputBuffer);
-
-        ffmpeg(tmpIn)
-            .audioCodec('libopus')
-            .audioChannels(1)
-            .audioFrequency(48000)
-            .format('ogg')
-            .on('end', () => {
-                try {
-                    const out = fs.readFileSync(tmpOut);
-                    fs.removeSync(tmpIn);
-                    fs.removeSync(tmpOut);
-                    resolve(out);
-                } catch (e) {
-                    reject(e);
-                }
-            })
-            .on('error', (err) => {
-                try { fs.removeSync(tmpIn); } catch (_) {}
-                try { fs.removeSync(tmpOut); } catch (_) {}
-                reject(err);
-            })
-            .save(tmpOut);
-    });
-}
-
 async function fetchMp3Buffer(videoUrl) {
-    const endpoints = [
+    const eps = [
         `https://api.chamindu.site/api/v1/youtube/mp3?url=${encodeURIComponent(videoUrl)}&quality=320kbps&api_key=${API_KEY}`,
         `https://api.chamindu.site/api/v1/youtube/mp3?url=${encodeURIComponent(videoUrl)}&api_key=${API_KEY}`
     ];
 
     let dlUrl = null;
-    let lastErr = 'Could not get 320kbps download link';
+    let lastErr = 'Could not get MP3 download link';
 
-    for (const ep of endpoints) {
+    for (const ep of eps) {
         try {
-            const { data } = await axios.get(ep, { timeout: 35000 });
-            dlUrl = extractDownloadUrl(data);
+            const { data } = await axios.get(ep, { timeout: 25000 });
+            dlUrl = extractUrl(data);
             if (dlUrl) break;
             if (data?.message || data?.error) lastErr = data.message || data.error;
         } catch (e) {
@@ -143,71 +107,88 @@ async function fetchMp3Buffer(videoUrl) {
 
     if (!dlUrl) throw new Error(lastErr);
 
-    const audioRes = await axios.get(dlUrl, {
+    const res = await axios.get(dlUrl, {
         responseType: 'arraybuffer',
-        timeout: 60000,
+        timeout: 45000,
         headers: { 'User-Agent': 'Mozilla/5.0' }
     });
 
-    const buf = Buffer.from(audioRes.data);
+    const buf = Buffer.from(res.data);
     if (!buf || buf.length < 1024) {
         throw new Error('Downloaded audio file is empty or invalid');
     }
     return buf;
 }
 
-function attachReplyListener(sock) {
-    if (!sock?.ev || attachedSockets.has(sock)) return;
-    attachedSockets.add(sock);
+async function toPtt(mp3Buf) {
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const inF = path.join(os.tmpdir(), `s_in_${id}.mp3`);
+    const outF = path.join(os.tmpdir(), `s_out_${id}.ogg`);
+
+    await fs.writeFile(inF, mp3Buf);
+    try {
+        await new Promise((resolve, reject) => {
+            ffmpeg(inF)
+                .audioCodec('libopus')
+                .audioChannels(1)
+                .audioFrequency(48000)
+                .format('ogg')
+                .on('end', resolve)
+                .on('error', reject)
+                .save(outF);
+        });
+        return await fs.readFile(outF);
+    } finally {
+        await fs.remove(inF).catch(() => {});
+        await fs.remove(outF).catch(() => {});
+    }
+}
+
+function attachListener(sock) {
+    if (!sock?.ev || boundSockets.has(sock)) return;
+    boundSockets.add(sock);
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
         for (const msg of messages) {
             try {
-                if (!msg?.message) continue;
-                const inner = msg.message.ephemeralMessage?.message || msg.message;
-                const choice = (
-                    inner.conversation ||
-                    inner.extendedTextMessage?.text ||
-                    ''
-                ).trim();
-
+                if (!msg?.message || !msg?.key?.remoteJid) continue;
+                const m = msg.message.ephemeralMessage?.message || msg.message;
+                const choice = (m.conversation || m.extendedTextMessage?.text || '').trim();
                 if (!['1', '2', '3'].includes(choice)) continue;
 
-                const stanzaId = inner.extendedTextMessage?.contextInfo?.stanzaId;
-                if (!stanzaId || !pendingSongs.has(stanzaId)) continue;
-
-                const songData = pendingSongs.get(stanzaId);
                 const chatId = msg.key.remoteJid;
+                const item = pendingByChat.get(chatId);
+                if (!item || Date.now() - item.at > 10 * 60 * 1000) continue;
 
-                await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } });
+                await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
 
-                const mp3Buffer = await fetchMp3Buffer(songData.url);
-                const safeTitle = (songData.title || 'HESHAN_OFC_SONG').replace(/[\\/:*?"<>|]/g, '').slice(0, 80);
+                const mp3 = await fetchMp3Buffer(item.url);
+                const safeTitle = (item.title || 'HESHAN_OFC_SONG').replace(/[\\/:*?"<>|]/g, '').slice(0, 80);
 
                 if (choice === '1') {
                     await sock.sendMessage(chatId, {
-                        audio: mp3Buffer,
+                        audio: mp3,
                         mimetype: 'audio/mpeg',
                         fileName: `${safeTitle}.mp3`
                     }, { quoted: msg });
                 } else if (choice === '2') {
                     await sock.sendMessage(chatId, {
-                        document: mp3Buffer,
+                        document: mp3,
                         mimetype: 'audio/mpeg',
                         fileName: `${safeTitle}.mp3`,
-                        caption: `🎵 *${songData.title}*\n🎧 _320kbps HQ • ${songData.botName}_\n\n${FOOTER}`
+                        caption: `🎵 *${item.title}*\n🎧 _320kbps HQ • ${item.botName}_\n\n${FOOTER}`
                     }, { quoted: msg });
                 } else if (choice === '3') {
-                    const pttBuffer = await convertToPTT(mp3Buffer);
+                    const ptt = await toPtt(mp3);
                     await sock.sendMessage(chatId, {
-                        audio: pttBuffer,
+                        audio: ptt,
                         mimetype: 'audio/ogg; codecs=opus',
                         ptt: true
                     }, { quoted: msg });
                 }
 
-                await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } });
+                await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } }).catch(() => {});
             } catch (err) {
                 console.error('[song-reply]', err.message);
                 await sock.sendMessage(msg.key.remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
@@ -222,21 +203,19 @@ function attachReplyListener(sock) {
 module.exports = {
     name: 'song',
     aliases: ['play', 'mp3', 'ytmp3'],
-    description: 'Search and download YouTube songs (Audio, Document, or Voice Note)',
-    async execute({ sock, msg, text, settings }) {
-        attachReplyListener(sock);
+    category: 'media',
+    description: 'Search and download YouTube songs (1: MP3, 2: Document, 3: Voice Note)',
+    async execute({ sock, msg, text, from, settings, reply, react }) {
+        attachListener(sock);
 
         if (!text) {
-            return await sock.sendMessage(msg.key.remoteJid, {
-                text: `🎵 *${settings.botName} MUSIC DOWNLOADER*\n\nUsage: *${settings.prefix}song <song name or YouTube link>*\n\n${FOOTER}`
-            }, { quoted: msg });
+            return reply(`🎵 *${settings.botName} MUSIC DOWNLOADER*\n\nUsage: *${settings.prefix}song <song name or YouTube link>*\n\n${FOOTER}`);
         }
 
-        await sock.sendMessage(msg.key.remoteJid, { react: { text: '🎶', key: msg.key } });
+        await react('🎶');
 
         try {
             const info = await searchSong(text);
-
             const cardText =
                 `╭━━━〔 🎧 *${settings.botName} MUSIC* 〕━━━╮\n` +
                 `┃\n` +
@@ -255,7 +234,7 @@ module.exports = {
             let sentCard = null;
             if (info.thumbnail) {
                 try {
-                    sentCard = await sock.sendMessage(msg.key.remoteJid, {
+                    sentCard = await sock.sendMessage(from, {
                         image: { url: info.thumbnail },
                         caption: cardText
                     }, { quoted: msg });
@@ -263,23 +242,19 @@ module.exports = {
             }
 
             if (!sentCard) {
-                sentCard = await sock.sendMessage(msg.key.remoteJid, { text: cardText }, { quoted: msg });
+                sentCard = await sock.sendMessage(from, { text: cardText }, { quoted: msg });
             }
 
-            if (sentCard?.key?.id) {
-                pendingSongs.set(sentCard.key.id, {
-                    url: info.url,
-                    title: info.title,
-                    botName: settings.botName
-                });
-                setTimeout(() => pendingSongs.delete(sentCard.key.id), 10 * 60 * 1000);
-            }
+            pendingByChat.set(from, {
+                url: info.url,
+                title: info.title,
+                botName: settings.botName,
+                at: Date.now()
+            });
         } catch (err) {
             console.error('[song]', err.message);
-            await sock.sendMessage(msg.key.remoteJid, { react: { text: '❌', key: msg.key } });
-            await sock.sendMessage(msg.key.remoteJid, {
-                text: `❌ *Song Error:* ${err.message}\n\n${FOOTER}`
-            }, { quoted: msg });
+            await react('❌');
+            await reply(`❌ *Song Error:* ${err.message}\n\n${FOOTER}`);
         }
     }
 };
