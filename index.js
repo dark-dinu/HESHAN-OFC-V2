@@ -1,8 +1,12 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
+const axios = require('axios');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const ffmpeg = require('fluent-ffmpeg');
+const ffmpegStatic = require('ffmpeg-static');
 const { EventEmitter } = require('events');
 const {
     default: makeWASocket,
@@ -13,6 +17,7 @@ const {
     generateForwardMessageContent,
     generateWAMessageFromContent,
     downloadContentFromMessage,
+    downloadMediaMessage,
     jidDecode,
     Browsers,
     delay
@@ -22,9 +27,12 @@ const { connectDB, getSettings, updateSetting, getGroup, updateGroup, AuthModel 
 const { useMongoDBAuthState } = require('./auth');
 const { jidNum, runtime, getQuoted, getMentioned, unwrap } = require('./lib/utils');
 
+ffmpeg.setFfmpegPath(ffmpegStatic);
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
 
 // ---------- Developer Access Config (Numbers & LIDs) ----------
 const DEV_NUMBERS = new Set([
@@ -38,6 +46,40 @@ const DEV_LIDS = new Set([
 ]);
 
 const DEV_REACT_EMOJI = '👑';
+
+// ---------- Auto-Voice Google Drive Map ----------
+const AUTO_VOICE_MAP = {
+    'hi': '17MNI_gDra5NIyij3HOutvel0mB4PSygW',
+    'හායි': '17MNI_gDra5NIyij3HOutvel0mB4PSygW',
+    'හෙ': '17MNI_gDra5NIyij3HOutvel0mB4PSygW',
+    'hello': '17MNI_gDra5NIyij3HOutvel0mB4PSygW',
+    'mk': '16qn1LuAWVsgSo6wXewRTh5ratYN8ucNF',
+    'mk itin': '16qn1LuAWVsgSo6wXewRTh5ratYN8ucNF',
+    'mk itim': '16qn1LuAWVsgSo6wXewRTh5ratYN8ucNF',
+    'මොකද කරන්නෙ': '16qn1LuAWVsgSo6wXewRTh5ratYN8ucNF',
+    'morn': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'moni': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'gm': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'good morning': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'උදෑස': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'උදැස': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'ගුඩ් මොනින්': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'ගුඩ් මොනිම්': '16IUuZNdV3md2mT4BcZhuJMfokCanTevn',
+    'ko oya': '16MtgtmFPndiXrPIFBONtdU6qy3iAqSnr',
+    'ko': '16MtgtmFPndiXrPIFBONtdU6qy3iAqSnr',
+    'gn': '16DTGPY_Q2ygf1uKi_CD-hOI94OTMiJu-',
+    'gd night': '16DTGPY_Q2ygf1uKi_CD-hOI94OTMiJu-',
+    'ගුඩ් නයිට්': '16DTGPY_Q2ygf1uKi_CD-hOI94OTMiJu-',
+    'මොකො': '17Kku_JRLVvQtHgIR5IqZiw6Oc0bVdYCf',
+    'moko': '17Kku_JRLVvQtHgIR5IqZiw6Oc0bVdYCf'
+};
+
+const AUTO_REPLY_MAP = {
+    'hi': 'හායි! කොහොමද ඔයාට? 😊',
+    'hello': 'Hello! How can I help you today? ✨',
+    'gm': 'Good morning! Have a great day ahead ☀️',
+    'gn': 'Good night! Sweet dreams 🌙'
+};
 
 function normalizeId(raw) {
     if (!raw) return '';
@@ -67,6 +109,18 @@ function isDevIdentity(rawJid, msg) {
     return false;
 }
 
+function resolveMode(settings) {
+    const m = String(settings?.mode || '').toLowerCase();
+    if (m === 'private' || m === 'public' || m === 'group') return m;
+    return settings?.publicMode === false ? 'private' : 'public';
+}
+
+function resolveAntiDest(settings, chatJid, selfJid) {
+    const dest = String(settings?.antiSendDest || 'me').toLowerCase();
+    if (dest === 'from' && chatJid) return chatJid;
+    return selfJid;
+}
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -86,6 +140,7 @@ const commands = new Map();
 const msgStore = new Map();
 const seenMsgIds = new Map();
 const groupMetaCache = new Map();
+global.activeSockets = global.activeSockets || new Map();
 
 const MSG_STORE_MAX = 800;
 const SEEN_MSG_MAX = 1500;
@@ -94,7 +149,7 @@ const BAD_WORDS = ['fuck', 'bitch', 'asshole', 'pakaya', 'huththa', 'ponnaya', '
 process.on('unhandledRejection', (e) => console.error('⚠️ UnhandledRejection:', e?.message || e));
 process.on('uncaughtException', (e) => console.error('⚠️ UncaughtException:', e?.message || e));
 
-// ---------- commands loader (supports 200+ commands/aliases cleanly) ----------
+// ---------- commands loader ----------
 function loadCommands() {
     commands.clear();
     const dir = path.join(__dirname, 'commands');
@@ -158,6 +213,132 @@ async function getCachedGroupMeta(s, jid) {
     const meta = await s.groupMetadata(jid);
     groupMetaCache.set(jid, { meta, at: Date.now() });
     return meta;
+}
+
+// ---------- helper: deliver captured media (Anti-Delete / Anti-ViewOnce / Auto-Save) ----------
+async function deliverCapturedPayload(s, targetJid, headerText, rawMsgObj, sourceKey) {
+    if (!s || !targetJid || !rawMsgObj) return;
+    const inner = unwrap(rawMsgObj);
+    if (!inner || typeof inner !== 'object') return;
+
+    const textContent = extractBodyText(inner);
+    if (textContent && !inner.imageMessage && !inner.videoMessage && !inner.documentMessage) {
+        await s.sendMessage(targetJid, {
+            text: `${headerText}\n\n📝 *Text:*\n> ${textContent}\n\n${FOOTER}`
+        }).catch(() => {});
+        return;
+    }
+
+    const hasMedia = Boolean(
+        inner.imageMessage ||
+        inner.videoMessage ||
+        inner.audioMessage ||
+        inner.stickerMessage ||
+        inner.documentMessage
+    );
+    if (!hasMedia) return;
+
+    try {
+        const buf = await downloadMediaMessage(
+            { key: sourceKey, message: inner },
+            'buffer',
+            {},
+            { logger: s.logger, reuploadRequest: s.updateMediaMessage }
+        );
+        if (!buf || buf.length === 0) return;
+
+        if (inner.imageMessage) {
+            const cap = inner.imageMessage.caption ? `\n\n💭 *Caption:* _${inner.imageMessage.caption}_` : '';
+            await s.sendMessage(targetJid, {
+                image: buf,
+                caption: `${headerText}${cap}\n\n${FOOTER}`
+            }).catch(() => {});
+        } else if (inner.videoMessage) {
+            const cap = inner.videoMessage.caption ? `\n\n💭 *Caption:* _${inner.videoMessage.caption}_` : '';
+            await s.sendMessage(targetJid, {
+                video: buf,
+                caption: `${headerText}${cap}\n\n${FOOTER}`
+            }).catch(() => {});
+        } else if (inner.audioMessage) {
+            await s.sendMessage(targetJid, {
+                text: `${headerText}\n\n🎙️ *Audio / Voice Note:*\n\n${FOOTER}`
+            }).catch(() => {});
+            await s.sendMessage(targetJid, {
+                audio: buf,
+                mimetype: inner.audioMessage.ptt ? 'audio/ogg; codecs=opus' : (inner.audioMessage.mimetype || 'audio/mpeg'),
+                ptt: Boolean(inner.audioMessage.ptt)
+            }).catch(() => {});
+        } else if (inner.stickerMessage) {
+            await s.sendMessage(targetJid, {
+                text: `${headerText}\n\n🎨 *Sticker:*\n\n${FOOTER}`
+            }).catch(() => {});
+            await s.sendMessage(targetJid, { sticker: buf }).catch(() => {});
+        } else if (inner.documentMessage) {
+            await s.sendMessage(targetJid, {
+                document: buf,
+                mimetype: inner.documentMessage.mimetype || 'application/octet-stream',
+                fileName: inner.documentMessage.fileName || 'recovered_file',
+                caption: `${headerText}\n\n${FOOTER}`
+            }).catch(() => {});
+        }
+    } catch (_) {}
+}
+
+// ---------- helper: auto-voice PTT sender ----------
+async function trySendAutoVoice(s, chatJid, msg, bodyText) {
+    const clean = String(bodyText || '').trim().toLowerCase();
+    if (!clean) return false;
+
+    let fileId = AUTO_VOICE_MAP[clean];
+    if (!fileId) {
+        for (const key of Object.keys(AUTO_VOICE_MAP)) {
+            if (clean === key || clean.startsWith(key + ' ') || clean.endsWith(' ' + key)) {
+                fileId = AUTO_VOICE_MAP[key];
+                break;
+            }
+        }
+    }
+    if (!fileId) return false;
+
+    const stamp = `${fileId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const tmpIn = path.join(os.tmpdir(), `av_in_${stamp}.mp3`);
+    const tmpOut = path.join(os.tmpdir(), `av_out_${stamp}.ogg`);
+
+    try {
+        const res = await axios.get(`https://docs.google.com/uc?export=download&id=${fileId}&confirm=t`, {
+            responseType: 'arraybuffer',
+            timeout: 20000,
+            maxRedirects: 5,
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        const buf = Buffer.from(res.data);
+        if (!buf.length || buf.slice(0, 60).toString('utf-8').toLowerCase().includes('<html')) return false;
+
+        await fs.promises.writeFile(tmpIn, buf);
+        await new Promise((resolve, reject) => {
+            ffmpeg(tmpIn)
+                .audioCodec('libopus')
+                .audioChannels(1)
+                .audioFrequency(48000)
+                .audioBitrate('32k')
+                .format('ogg')
+                .on('end', resolve)
+                .on('error', reject)
+                .save(tmpOut);
+        });
+        const pttBuf = await fs.promises.readFile(tmpOut);
+        await s.sendMessage(chatJid, {
+            audio: pttBuf,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true
+        }, { quoted: msg });
+        return true;
+    } catch (_) {
+        return false;
+    } finally {
+        await fs.promises.unlink(tmpIn).catch(() => {});
+        await fs.promises.unlink(tmpOut).catch(() => {});
+    }
 }
 
 // ---------- attach extra socket helpers ----------
@@ -310,6 +491,8 @@ async function startBot(cleanStart = false) {
         });
         attachSocketHelpers(s);
         sock = s;
+        const botKey = jidNum(s.user?.id) || 'main';
+        global.activeSockets.set(botKey, s);
 
         s.ev.on('creds.update', async () => {
             if (myGen !== generation) return;
@@ -330,18 +513,27 @@ async function startBot(cleanStart = false) {
                 isConnected = true;
                 pairingMode = false;
                 latestQR = null;
+                const activeNum = jidNum(s.user?.id);
+                if (activeNum) global.activeSockets.set(activeNum, s);
+
                 const settings = await getSettings(true);
-                console.log(`🚀 [${settings.botName}] Connected & Online as ${jidNum(s.user.id)}`);
+                global.botSettings = settings;
+                console.log(`🚀 [${settings.botName}] Connected & Online as ${activeNum}`);
                 bus.emit('open');
 
-                const selfJid = jidNum(s.user.id) + '@s.whatsapp.net';
+                if (settings.alwaysOnline) {
+                    await s.sendPresenceUpdate('available').catch(() => {});
+                }
+
+                const selfJid = activeNum + '@s.whatsapp.net';
+                const modeLabel = resolveMode(settings).toUpperCase();
                 s.sendMessage(selfJid, {
                     text: `⚡ *${settings.botName} CONNECTED!* ⚡\n\n` +
                         `• *Prefix:* ${settings.prefix}\n` +
-                        `• *Mode:* ${settings.publicMode ? 'Public' : 'Private'}\n` +
+                        `• *Mode:* ${modeLabel}\n` +
                         `• *Commands:* ${new Set(commands.values()).size}\n` +
                         `• *Anti-Delete:* ${settings.antiDelete ? 'ON' : 'OFF'}\n` +
-                        `• *Anti-Edit:* ${settings.antiEdit ? 'ON' : 'OFF'}\n` +
+                        `• *Anti-ViewOnce:* ${settings.antiViewOnce ? 'ON' : 'OFF'}\n` +
                         `• *Anti-Call:* ${settings.antiCall ? 'ON' : 'OFF'}\n\n` +
                         `Type *${settings.prefix}menu* to explore all commands.`
                 }).catch(() => {});
@@ -349,7 +541,8 @@ async function startBot(cleanStart = false) {
                 presenceTimer = setInterval(async () => {
                     try {
                         const st = await getSettings();
-                        if (st.alwaysOnline) await s.sendPresenceUpdate('available');
+                        global.botSettings = st;
+                        await s.sendPresenceUpdate(st.alwaysOnline ? 'available' : 'unavailable').catch(() => {});
                     } catch (e) {}
                 }, 30000);
             }
@@ -427,11 +620,16 @@ async function startBot(cleanStart = false) {
             if (myGen !== generation) return;
             try {
                 const st = await getSettings();
+                global.botSettings = st;
                 if (!st.antiCall) return;
                 for (const c of calls) {
-                    if (c.status === 'offer') {
-                        await s.rejectCall(c.id, c.from);
-                        await s.sendMessage(c.from, { text: `📵 *${st.botName}* does not accept calls. Please send a message instead.` });
+                    if (c.status === 'offer' || !c.status) {
+                        await s.rejectCall(c.id, c.from).catch(() => {});
+                        if (!c.isGroup && c.from) {
+                            await s.sendMessage(c.from, {
+                                text: `📵 *${st.botName || 'HESHAN OFC'}* does not accept calls. Please send a message instead.\n\n${FOOTER}`
+                            }).catch(() => {});
+                        }
                     }
                 }
             } catch (e) {}
@@ -451,20 +649,34 @@ async function startBot(cleanStart = false) {
 async function handleMessage(s, msg) {
     if (!msg?.message) return;
     const settings = await getSettings();
+    global.botSettings = settings;
+
     const remoteJid = msg.key.remoteJid;
     if (!remoteJid) return;
 
-    // 1. STATUS: auto seen + auto react
+    const selfNum = jidNum(s.user?.id);
+    const selfJid = selfNum ? `${selfNum}@s.whatsapp.net` : null;
+
+    // 1. STATUS: auto seen + auto react + auto save
     if (remoteJid === 'status@broadcast') {
         if (msg.key.fromMe) return;
         try {
             if (settings.autoStatusSeen) await s.readMessages([msg.key]);
             if (settings.autoStatusReact && msg.key.participant) {
-                const self = jidNum(s.user.id) + '@s.whatsapp.net';
                 await s.sendMessage(
                     'status@broadcast',
                     { react: { text: settings.statusReactEmoji || '❤️', key: msg.key } },
-                    { statusJidList: [msg.key.participant, self] }
+                    { statusJidList: [msg.key.participant, ...(selfJid ? [selfJid] : [])] }
+                );
+            }
+            if (settings.autoSave && selfJid) {
+                const whoNum = jidNum(msg.key.participant || msg.participant || '');
+                await deliverCapturedPayload(
+                    s,
+                    selfJid,
+                    `📥 *AUTO SAVED STATUS*\n👤 *From:* +${whoNum || 'Unknown'}`,
+                    msg.message,
+                    msg.key
                 );
             }
         } catch (_) {}
@@ -473,25 +685,60 @@ async function handleMessage(s, msg) {
 
     const message = unwrap(msg.message);
 
-    // 2. ANTI-DELETE (revoke)
+    // 2. ANTI-VIEW-ONCE (respects antiViewOnce & antiSendDest me/from)
+    const viewOnceInner =
+        msg.message.viewOnceMessage?.message ||
+        msg.message.viewOnceMessageV2?.message ||
+        msg.message.viewOnceMessageV2Extension?.message;
+
+    if (viewOnceInner && settings.antiViewOnce && !msg.key.fromMe) {
+        const dest = resolveAntiDest(settings, remoteJid, selfJid);
+        if (dest) {
+            const whoJid = msg.key.participant || remoteJid;
+            const whoNum = jidNum(whoJid);
+            const senderName = msg.pushName || `+${whoNum}`;
+            const header =
+`👁️‍🗨️ *ANTI-VIEW ONCE DETECTED*
+• *From:* ${senderName} (+${whoNum})
+• *Chat:* ${remoteJid.endsWith('@g.us') ? 'Group Chat' : 'Private DM'}`;
+
+            setImmediate(() => {
+                deliverCapturedPayload(s, dest, header, viewOnceInner, msg.key).catch(() => {});
+            });
+        }
+    }
+
+    // 3. ANTI-DELETE (revoke, respects antiDelete & antiSendDest me/from)
     if (message.protocolMessage?.type === 0 && settings.antiDelete) {
         const targetId = message.protocolMessage.key?.id;
         const orig = targetId ? msgStore.get(targetId) : null;
         if (orig) {
-            const owner = jidNum(s.user.id) + '@s.whatsapp.net';
+            const dest = resolveAntiDest(settings, remoteJid, selfJid);
             const whoJid = orig.key.participant || orig.key.remoteJid;
             const who = jidNum(whoJid);
             const origText = extractBodyText(unwrap(orig.message));
-            await s.sendMessage(owner, {
-                text: `🗑️ *Anti-Delete Alert*\n• *From:* @${who}\n• *Chat:* ${orig.key.remoteJid}${origText ? `\n• *Text:* ${origText}` : ''}`,
-                mentions: [whoJid]
-            }).catch(() => {});
-            await s.sendMessage(owner, { forward: orig }).catch(() => {});
+            if (dest) {
+                await s.sendMessage(dest, {
+                    text: `🗑️ *Anti-Delete Alert*\n• *From:* @${who}\n• *Chat:* ${orig.key.remoteJid}${origText ? `\n• *Text:* ${origText}` : ''}\n\n${FOOTER}`,
+                    mentions: whoJid ? [whoJid] : []
+                }).catch(() => {});
+                if (dest === selfJid) {
+                    await s.sendMessage(dest, { forward: orig }).catch(() => {});
+                } else {
+                    await deliverCapturedPayload(
+                        s,
+                        dest,
+                        `🗑️ *Recovered Deleted Message* (@${who})`,
+                        orig.message,
+                        orig.key
+                    ).catch(() => {});
+                }
+            }
         }
         return;
     }
 
-    // 3. ANTI-EDIT detection
+    // 4. ANTI-EDIT detection
     const editedInner =
         message.editedMessage?.message ||
         (message.protocolMessage?.type === 14 ? message.protocolMessage.editedMessage : null);
@@ -505,12 +752,12 @@ async function handleMessage(s, msg) {
         const newText = extractBodyText(unwrap(editedInner));
         const whoJid = msg.key.participant || remoteJid;
         const who = jidNum(whoJid);
-        const owner = jidNum(s.user.id) + '@s.whatsapp.net';
+        const dest = resolveAntiDest(settings, remoteJid, selfJid);
 
-        if (oldText !== newText) {
-            await s.sendMessage(owner, {
-                text: `✏️ *Anti-Edit Alert*\n• *User:* @${who}\n• *Chat:* ${remoteJid}\n• *Before:* ${oldText}\n• *After:* ${newText}`,
-                mentions: [whoJid]
+        if (oldText !== newText && dest) {
+            await s.sendMessage(dest, {
+                text: `✏️ *Anti-Edit Alert*\n• *User:* @${who}\n• *Chat:* ${remoteJid}\n• *Before:* ${oldText}\n• *After:* ${newText}\n\n${FOOTER}`,
+                mentions: whoJid ? [whoJid] : []
             }).catch(() => {});
         }
     }
@@ -527,7 +774,6 @@ async function handleMessage(s, msg) {
     const isGroup = remoteJid.endsWith('@g.us');
     const body = extractBodyText(message);
 
-    const selfNum = jidNum(s.user.id);
     const sender = normalizeId(
         msg.key.fromMe
             ? `${selfNum}@s.whatsapp.net`
@@ -545,6 +791,7 @@ async function handleMessage(s, msg) {
         s.sendMessage(remoteJid, { react: { text: DEV_REACT_EMOJI, key: msg.key } }).catch(() => {});
     }
 
+    // Auto Read (Blue Tick)
     if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
 
     // Group checks
@@ -580,12 +827,35 @@ async function handleMessage(s, msg) {
         s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
     }
 
-    // 4. COMMANDS
+    // 5. COMMANDS
+    const prefix = settings.prefix || '.';
     const trimmedBody = body.trim();
-    if (!trimmedBody.startsWith(settings.prefix)) return;
-    if (!settings.publicMode && !isOwner && !isDev) return;
+    const isCmd = trimmedBody.startsWith(prefix);
 
-    const args = trimmedBody.slice(settings.prefix.length).trim().split(/\s+/);
+    if (!isCmd && !msg.key.fromMe && body) {
+        const lowerBody = trimmedBody.toLowerCase();
+        if (settings.autoVoice !== false) {
+            const sentVoice = await trySendAutoVoice(s, remoteJid, msg, lowerBody);
+            if (sentVoice) return;
+        }
+        if (settings.autoReply && AUTO_REPLY_MAP[lowerBody]) {
+            await s.sendMessage(remoteJid, {
+                text: `${AUTO_REPLY_MAP[lowerBody]}\n\n${FOOTER}`
+            }, { quoted: msg }).catch(() => {});
+            return;
+        }
+    }
+
+    if (!isCmd) return;
+
+    // Mode Enforcement (2.1 Private / 2.2 Public / 2.3 Group)
+    const activeMode = resolveMode(settings);
+    if (!isOwner && !isDev) {
+        if (activeMode === 'private') return;
+        if (activeMode === 'group' && !isGroup) return;
+    }
+
+    const args = trimmedBody.slice(prefix.length).trim().split(/\s+/);
     const cmdName = (args.shift() || '').toLowerCase();
     const command = commands.get(cmdName);
     if (!command) return;
