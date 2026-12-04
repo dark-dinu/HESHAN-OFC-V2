@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 
 // 👉 PUT YOUR CUSTOM MENU IMAGE URL HERE (optional)
-const MENU_IMG_URL = '';
+const MENU_IMG_URL = 'https://files.catbox.moe/g9m3i1.png';
 
 // Active Menu Reply Sessions (O(1) Hash Map)
 global.menuTracker = global.menuTracker || new Map();
