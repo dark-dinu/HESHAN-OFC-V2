@@ -11,8 +11,36 @@ ffmpeg.setFfmpegPath(ffmpegPath);
 const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
 
-const pendingByChat = new Map();
+// Key format: `${botKey}:${chatId}:${cardMsgId}` -> song item
+const pendingByCard = new Map();
 const boundSockets = new WeakSet();
+
+function getBotKey(sock) {
+    const num = String(sock?.user?.id || '').split(':')[0].split('@')[0];
+    const lid = String(sock?.user?.lid || '').split(':')[0].split('@')[0];
+    return sock?.sessionId || num || lid || 'default';
+}
+
+function getQuotedContext(msg) {
+    const m = msg?.message?.ephemeralMessage?.message || msg?.message;
+    const ctx =
+        m?.extendedTextMessage?.contextInfo ||
+        m?.imageMessage?.contextInfo ||
+        m?.videoMessage?.contextInfo ||
+        m?.documentMessage?.contextInfo ||
+        null;
+    const stanzaId = ctx?.stanzaId || null;
+    const participant = ctx?.participant || null;
+    return { stanzaId, participant };
+}
+
+function isMessageFromThisBot(sock, participantJid) {
+    if (!participantJid) return false;
+    const pNum = String(participantJid).split(':')[0].split('@')[0];
+    const selfNum = String(sock?.user?.id || '').split(':')[0].split('@')[0];
+    const selfLid = String(sock?.user?.lid || '').split(':')[0].split('@')[0];
+    return Boolean(pNum && ((selfNum && pNum === selfNum) || (selfLid && pNum === selfLid)));
+}
 
 function extractUrl(payload) {
     if (!payload) return null;
@@ -150,6 +178,8 @@ function attachListener(sock) {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
+        const botKey = getBotKey(sock);
+
         for (const msg of messages) {
             try {
                 if (!msg?.message || !msg?.key?.remoteJid) continue;
@@ -157,9 +187,19 @@ function attachListener(sock) {
                 const choice = (m.conversation || m.extendedTextMessage?.text || '').trim();
                 if (!['1', '2', '3'].includes(choice)) continue;
 
+                const { stanzaId, participant } = getQuotedContext(msg);
+                if (!stanzaId) continue;
+
                 const chatId = msg.key.remoteJid;
-                const item = pendingByChat.get(chatId);
-                if (!item || Date.now() - item.at > 10 * 60 * 1000) continue;
+                const cardKey = `${botKey}:${chatId}:${stanzaId}`;
+                const item = pendingByCard.get(cardKey);
+
+                // Only answer if the quoted message belongs to THIS bot and is in pendingByCard
+                if (!item || !isMessageFromThisBot(sock, participant)) continue;
+                if (Date.now() - item.at > 10 * 60 * 1000) {
+                    pendingByCard.delete(cardKey);
+                    continue;
+                }
 
                 await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
 
@@ -205,6 +245,7 @@ module.exports = {
     aliases: ['play', 'mp3', 'ytmp3'],
     category: 'media',
     description: 'Search and download YouTube songs (1: MP3, 2: Document, 3: Voice Note)',
+    attach: attachListener,
     async execute({ sock, msg, text, from, settings, reply, react }) {
         attachListener(sock);
 
@@ -245,12 +286,16 @@ module.exports = {
                 sentCard = await sock.sendMessage(from, { text: cardText }, { quoted: msg });
             }
 
-            pendingByChat.set(from, {
-                url: info.url,
-                title: info.title,
-                botName: settings.botName,
-                at: Date.now()
-            });
+            const cardId = sentCard?.key?.id;
+            if (cardId) {
+                const botKey = getBotKey(sock);
+                pendingByCard.set(`${botKey}:${from}:${cardId}`, {
+                    url: info.url,
+                    title: info.title,
+                    botName: settings.botName,
+                    at: Date.now()
+                });
+            }
         } catch (err) {
             console.error('[song]', err.message);
             await react('❌');
