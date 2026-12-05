@@ -1,15 +1,31 @@
 const { proto, initAuthCreds, BufferJSON } = require('@whiskeysockets/baileys');
 const { AuthModel } = require('./lib/database');
 
-// MongoDB backed Baileys auth state
-const useMongoDBAuthState = async () => {
+function normalizeSessionId(sessionId = 'main') {
+    const clean = String(sessionId || 'main')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '_');
+    return clean || 'main';
+}
+
+function scopedKey(sessionId, key) {
+    return `${sessionId}::${key}`;
+}
+
+// MongoDB backed Baileys auth state per sessionId
+const useMongoDBAuthState = async (rawSessionId = 'main') => {
+    const sessionId = normalizeSessionId(rawSessionId);
+
     const writeData = async (data, key) => {
+        const k = scopedKey(sessionId, key);
         const value = JSON.stringify(data, BufferJSON.replacer);
-        await AuthModel.updateOne({ key }, { $set: { key, value } }, { upsert: true });
+        await AuthModel.updateOne({ key: k }, { $set: { key: k, value } }, { upsert: true });
     };
 
     const readData = async (key) => {
-        const doc = await AuthModel.findOne({ key }).lean();
+        const k = scopedKey(sessionId, key);
+        const doc = await AuthModel.findOne({ key: k }).lean();
         if (!doc) return null;
         try {
             return JSON.parse(doc.value, BufferJSON.reviver);
@@ -19,26 +35,30 @@ const useMongoDBAuthState = async () => {
     };
 
     const removeData = async (key) => {
-        await AuthModel.deleteOne({ key });
+        const k = scopedKey(sessionId, key);
+        await AuthModel.deleteOne({ key: k });
     };
 
     const clearAllAuth = async () => {
-        await AuthModel.deleteMany({});
+        const prefix = `${sessionId}::`;
+        const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        await AuthModel.deleteMany({ key: new RegExp(`^${escaped}`) });
     };
 
     const creds = (await readData('creds')) || initAuthCreds();
 
     return {
+        sessionId,
         state: {
             creds,
             keys: {
                 get: async (type, ids) => {
                     const data = {};
-                    const keys = ids.map(id => `${type}-${id}`);
-                    const docs = await AuthModel.find({ key: { $in: keys } }).lean();
+                    const keyPairs = ids.map(id => ({ id, fullKey: scopedKey(sessionId, `${type}-${id}`) }));
+                    const docs = await AuthModel.find({ key: { $in: keyPairs.map(x => x.fullKey) } }).lean();
                     const map = new Map(docs.map(d => [d.key, d.value]));
-                    for (const id of ids) {
-                        const raw = map.get(`${type}-${id}`);
+                    for (const { id, fullKey } of keyPairs) {
+                        const raw = map.get(fullKey);
                         let value = null;
                         if (raw) {
                             try { value = JSON.parse(raw, BufferJSON.reviver); } catch { value = null; }
@@ -68,4 +88,4 @@ const useMongoDBAuthState = async () => {
     };
 };
 
-module.exports = { useMongoDBAuthState };
+module.exports = { useMongoDBAuthState, normalizeSessionId, scopedKey };
