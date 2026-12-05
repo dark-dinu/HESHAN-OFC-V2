@@ -3,17 +3,10 @@ const path = require('path');
 
 // 👉 PUT YOUR CUSTOM ALIVE LOGO URL HERE (optional)
 const ALIVE_LOGO_URL = '';
-const DEFAULT_LOGO_URL = 'https://files.catbox.moe/k315x4.jpg';
 
-// ⚡ Memory (RAM) Caching for Instant Access
-let cachedLogo = null;
+let cachedLogoBuffer = null;
 
-(function initLogoCache() {
-    if (ALIVE_LOGO_URL && /^https?:\/\//i.test(ALIVE_LOGO_URL)) {
-        cachedLogo = { url: ALIVE_LOGO_URL };
-        return;
-    }
-
+(function loadLocalLogo() {
     const candidates = [
         path.join(__dirname, '..', 'logo.jpg'),
         path.join(__dirname, '..', 'logo.png'),
@@ -28,24 +21,20 @@ let cachedLogo = null;
             if (fs.existsSync(p)) {
                 const buf = fs.readFileSync(p);
                 if (buf && buf.length > 0) {
-                    cachedLogo = buf;
+                    cachedLogoBuffer = buf;
                     return;
                 }
             }
         } catch (_) {}
     }
-
-    cachedLogo = { url: DEFAULT_LOGO_URL };
 })();
 
-// Supports both calling styles:
-// 1) execute({ sock, msg, args, isDev, isOwner, from, settings })
-// 2) execute(sock, msg, args, isDev, BOT_NAME)
 module.exports = {
     name: 'alive',
     aliases: ['bot', 'info', 'online'],
     category: 'main',
-    description: 'Show HESHAN OFC live alive card with logo',
+    description: 'Show HESHAN OFC live alive card',
+
     async execute(ctxOrSock, msgArg, argsArg, isDevArg, botNameArg) {
         const isObj = ctxOrSock && typeof ctxOrSock.sendMessage !== 'function';
         const sock = isObj ? ctxOrSock.sock : ctxOrSock;
@@ -53,54 +42,51 @@ module.exports = {
         if (!sock || !msg?.key) return;
 
         const isMe = Boolean(msg.key.fromMe);
-        let chatJid = msg.key.remoteJid || (isObj ? ctxOrSock.from : null);
+        const chatJid = (isObj && ctxOrSock.from) || msg.key.remoteJid;
         if (!chatJid) return;
 
         const BOT_NAME =
-            (isObj && ctxOrSock.settings?.botName) ||
+            (isObj && (ctxOrSock.settings?.botName || ctxOrSock.settings?.BOT_NAME)) ||
             botNameArg ||
             'HESHAN OFC';
 
-        // 🛡️ 1. LID & Self-Chat Auto-Routing
-        if (chatJid.includes('@lid') || (isMe && !chatJid.endsWith('@g.us'))) {
-            const myNumber = sock.user?.id
-                ? sock.user.id.split(':')[0].split('@')[0].replace(/[^0-9]/g, '')
-                : '';
-            if (myNumber) chatJid = `${myNumber}@s.whatsapp.net`;
-        }
-
-        // 🛡️ 2. Safe Quoted Guard (prevents WhatsApp 400 error on self-quoted messages)
         const quoteOption = isMe ? undefined : { quoted: msg };
 
+        sock.sendMessage(chatJid, { react: { text: '👤', key: msg.key } }).catch(() => {});
+
+        const aliveText =
+            `👨🏻‍💻⃝➥❬ ʜᴇꜱʜᴀɴ ᴏꜰᴄ ❭\n\n` +
+            `> *➥ɴᴀᴍᴇ ◅◇▻ ${BOT_NAME} 👑*\n` +
+            `> *➥ꜰʀᴏᴍ ◅◇▻ 𝐄𝐌𝐁𝐈𝐋𝐈𝐏𝐈𝐓𝐈𝐘𝐀 ☘️*\n` +
+            `> *➥ᴀɢᴇ   ◅◇▻ 18 📍*\n` +
+            `> *➥ɢᴇɴᴅᴇʀ ◅◇▻ 𝐁𝐎𝐘 👤*\n\n` +
+            `> *❬“Talk is cheap. I write code that speaks for itself.”❭*\n` +
+            `> *❬Crafting the digital future, one line at a time.❭*\n\n` +
+            `*© ${BOT_NAME} 2026 𝐔𝐏𝐃𝐀𝐓𝐄 ❄️*`;
+
         try {
-            // Non-blocking reaction
-            sock.sendMessage(chatJid, { react: { text: '👤', key: msg.key } }).catch(() => {});
+            const mediaSource =
+                (ALIVE_LOGO_URL && /^https?:\/\//i.test(ALIVE_LOGO_URL) && { url: ALIVE_LOGO_URL }) ||
+                (cachedLogoBuffer && cachedLogoBuffer.length > 0 && cachedLogoBuffer) ||
+                null;
 
-            // Alive Card Template
-            const aliveText =
-                `👨🏻‍💻⃝➥❬ ʜᴇꜱʜᴀɴ ᴏꜰᴄ ❭\n\n` +
-                `> *➥ɴᴀᴍᴇ ◅◇▻ ${BOT_NAME} 👑*\n` +
-                `> *➥ꜰʀᴏᴍ ◅◇▻ 𝐄𝐌𝐁𝐈𝐋𝐈𝐏𝐈𝐓𝐈𝐘𝐀 ☘️*\n` +
-                `> *➥ᴀɢᴇ   ◅◇▻ 18 📍*\n` +
-                `> *➥ɢᴇɴᴅᴇʀ ◅◇▻ 𝐁𝐎𝐘 👤*\n\n` +
-                `> *❬“Talk is cheap. I write code that speaks for itself.”❭*\n` +
-                `> *❬Crafting the digital future, one line at a time.❭*\n\n` +
-                `*© ${BOT_NAME} 2026 𝐔𝐏𝐃𝐀𝐓𝐄 ❄️*`;
-
-            // Ultra-Fast Zero-Lag Dispatch with Logo
-            try {
-                await sock.sendMessage(chatJid, {
-                    image: cachedLogo,
-                    caption: aliveText
-                }, quoteOption);
-            } catch (_) {
-                await sock.sendMessage(chatJid, {
-                    image: { url: DEFAULT_LOGO_URL },
-                    caption: aliveText
-                }, quoteOption);
+            if (mediaSource) {
+                try {
+                    await sock.sendMessage(
+                        chatJid,
+                        { image: mediaSource, caption: aliveText },
+                        quoteOption
+                    );
+                    return;
+                } catch (_) {
+                    // Fallback to text if image upload fails
+                }
             }
+
+            await sock.sendMessage(chatJid, { text: aliveText }, quoteOption);
         } catch (err) {
             console.error('[ALIVE ERROR]:', err.message);
+            await sock.sendMessage(chatJid, { text: aliveText }).catch(() => {});
         }
     }
 };
