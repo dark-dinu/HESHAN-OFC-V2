@@ -79,7 +79,7 @@ function buildCategoryText(choice, { p, bName, link }) {
   switch (choice) {
     case '1':
       return {
-        reactIcon: '🌸',
+        reactIcon: '❄️',
         subText:
 `🎀 ｡ﾟ•┈୨ *GENERAL & INFO* ୧┈•ﾟ｡ 🐾
 ━━━━━━━━━━━━━━━━━━━━━━
@@ -253,7 +253,7 @@ module.exports = {
 
     attachMenuReplyEngine(sock);
 
-    sock.sendMessage(targetChat, { react: { text: '💖', key: msg.key } }).catch(() => {});
+    sock.sendMessage(targetChat, { react: { text: '📜', key: msg.key } }).catch(() => {});
 
     try {
       const uptimeSec = process.uptime() | 0;
@@ -278,18 +278,18 @@ module.exports = {
   📦 *Commands Loaded:* \`${totalCmds} Modules\`
 
 ━━━━━━━━━━━━━━━━━━━━━━
-🌸 *CHOOSE A CATEGORY* 🌸
+🎭 *CHOOSE A CATEGORY* 🎭
 
-  🌸 *[ 1 ]* ➔ General & Info
-  📥 *[ 2 ]* ➔ Media Downloader
-  🛡️ *[ 3 ]* ➔ Stealth & Config
-  👑 *[ 4 ]* ➔ System & Cluster
-  ⏰ *[ 5 ]* ➔ Automation & Timers ✨
-  📜 *[ 6 ]* ➔ Full Command Index
+  🌸 *[1️⃣]* ➔ General & Info
+  📥 *[2️⃣]* ➔ Media Downloader
+  🛡️ *[3️⃣]* ➔ Stealth & Config
+  👑 *[4️⃣]* ➔ System & Cluster
+  ⏰ *[5️⃣]* ➔ Automation & Timers ✨
+  📜 *[6️⃣]* ➔ Full Command Index
 
 ━━━━━━━━━━━━━━━━━━━━━━
-🍬 _Reply with *1 - 6* to view commands softly~ (˶˃ ᵕ ˂˶)_
-💖 *Official Core* • ${fixedLink}`;
+🪄 _Reply with *1 - 6* to view commands softly~ (˶˃ ᵕ ˂˶)_
+🪅 *Official Core* • ${fixedLink}`;
 
       const sentMsg = await sendMenuMedia(sock, targetChat, msg, mainCard);
 
