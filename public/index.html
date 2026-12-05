@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#07080c">
-<title>HESHAN OFC | Link your WhatsApp</title>
-<meta name="description" content="Link your WhatsApp to the HESHAN OFC multi-device bot using a pairing code or QR code.">
+<title>HESHAN OFC | Unlimited WhatsApp Bot Portal</title>
+<meta name="description" content="Link unlimited WhatsApp bots to HESHAN OFC using a pairing code or QR code.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -41,7 +41,7 @@ header{padding:calc(16px + env(safe-area-inset-top)) 0 16px;border-bottom:1px so
 .iconbtn{width:40px;height:40px;display:grid;place-items:center;border-radius:11px;border:1px solid var(--line2);background:var(--surface);color:var(--text);cursor:pointer;transition:.18s}
 .iconbtn:hover{background:var(--surface2)}
 .navr{display:flex;align-items:center;gap:10px}
-@media(max-width:420px){.pill #stText{max-width:96px;overflow:hidden;text-overflow:ellipsis}}
+@media(max-width:420px){.pill #stText{max-width:110px;overflow:hidden;text-overflow:ellipsis}}
 #ov{position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(3px);opacity:0;pointer-events:none;transition:.25s;z-index:30}
 #ov.open{opacity:1;pointer-events:auto}
 #drawer{position:fixed;top:0;right:0;bottom:0;width:min(440px,100vw);background:var(--bg);border-left:1px solid var(--line2);z-index:31;transform:translateX(102%);transition:transform .3s ease;overflow-y:auto;padding:calc(18px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));visibility:hidden}
@@ -64,7 +64,6 @@ header{padding:calc(16px + env(safe-area-inset-top)) 0 16px;border-bottom:1px so
 .eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;color:var(--accent);margin-bottom:16px}
 .eyebrow::before{content:"";width:20px;height:2px;background:var(--accent)}
 h1{font-size:clamp(30px,5vw,44px);line-height:1.12;font-weight:800;letter-spacing:-1px;margin-bottom:12px}
-h1 span{color:var(--accent)}
 .lead{font-size:15.5px;line-height:1.65;color:var(--mute)}
 .stats{margin-bottom:28px;display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:var(--r);background:var(--surface);overflow:hidden}
 .stat{padding:16px 18px}
@@ -85,21 +84,34 @@ h1 span{color:var(--accent)}
 .chead .sub{margin:2px 0 0}
 .card h2{font-size:18px;font-weight:700;letter-spacing:-.2px}
 .card .sub{font-size:13.5px;color:var(--mute);margin:4px 0 0}
+
+/* active bots list */
+.bots-box{margin-bottom:18px;padding:12px 14px;border-radius:14px;background:var(--bg);border:1px solid var(--line)}
+.bots-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12px;font-weight:600;letter-spacing:.4px;text-transform:uppercase;color:var(--mute)}
+.bots-list{display:grid;gap:8px;max-height:220px;overflow-y:auto}
+.bot-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:11px;background:var(--surface);border:1px solid var(--line);font-size:13px}
+.bot-item.active{border-color:rgba(232,41,75,.55);background:rgba(232,41,75,.07)}
+.bot-meta{display:flex;align-items:center;gap:8px;min-width:0}
+.bot-meta b{font-size:13.5px;white-space:nowrap}
+.bot-meta span{color:var(--mute);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bot-actions{display:flex;gap:6px;flex:none}
+.tagbtn{padding:6px 10px;border-radius:8px;border:1px solid var(--line2);background:var(--surface2);color:var(--text);font:500 12px var(--font);cursor:pointer}
+.tagbtn:hover{border-color:var(--accent)}
+
 .tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:12px;background:var(--bg);border:1px solid var(--line);margin-bottom:20px}
 .tab{display:flex;align-items:center;justify-content:center;gap:8px;padding:11px;border:0;border-radius:9px;background:transparent;color:var(--mute);font:600 14px var(--font);cursor:pointer;transition:.18s}
 .tab[aria-selected=true]{background:var(--surface2);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
 .pane[hidden]{display:none}
 label{display:block;font-size:13px;font-weight:500;margin-bottom:8px}
-.field{margin-bottom:6px}
+.field{margin-bottom:14px}
 input{width:100%;padding:14px 16px;border-radius:12px;border:1px solid var(--line2);background:var(--bg);color:var(--text);font:500 16px var(--font);letter-spacing:.3px;transition:.18s}
 input::placeholder{color:var(--dim)}
 input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 4px rgba(232,41,75,.14)}
-.hint{font-size:12.5px;color:var(--dim);margin:8px 0 18px}
+.hint{font-size:12.5px;color:var(--dim);margin:6px 0 14px}
 .btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:14px;border:0;border-radius:12px;font:600 15px var(--font);color:#fff;cursor:pointer;background:linear-gradient(180deg,var(--accent),var(--accent2));box-shadow:0 8px 22px rgba(232,41,75,.3);transition:.18s}
 .btn:hover{filter:brightness(1.08);transform:translateY(-1px)}
 .btn:active{transform:none}
 .btn:disabled{opacity:.6;cursor:wait;transform:none}
-.btn.sec{background:var(--surface2);box-shadow:inset 0 0 0 1px var(--line2);color:var(--text)}
 button:focus-visible,input:focus-visible{outline:2px solid var(--warn);outline-offset:2px}
 .mini{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border-radius:10px;border:1px solid var(--line2);background:var(--surface2);color:var(--text);font:500 13px var(--font);cursor:pointer}
 .mini:hover{background:#1b1f2c}
@@ -121,18 +133,8 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--warn);outline-o
 .steps li{display:flex;gap:12px;font-size:13.5px;color:var(--mute)}
 .steps li i{flex:none;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;background:var(--surface2);border:1px solid var(--line2);font:600 11.5px var(--font);font-style:normal;color:var(--text)}
 
-/* connected */
-.done{text-align:center;padding:8px 0 0}
-.done .ok{width:56px;height:56px;margin:0 auto 14px;border-radius:50%;display:grid;place-items:center;background:rgba(46,207,145,.12);color:var(--ok);border:1px solid rgba(46,207,145,.35)}
-.done .ok svg{width:26px;height:26px}
-.done h2{margin-bottom:6px}
-.done p{font-size:14px;color:var(--mute);margin-bottom:20px}
-.info{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:18px;text-align:left}
-.info div{display:flex;justify-content:space-between;gap:12px;background:var(--bg);padding:12px 14px;font-size:13.5px}
-.info span{color:var(--mute)}
 .warn{display:flex;gap:10px;padding:12px 14px;border-radius:12px;border:1px solid rgba(242,184,75,.35);background:rgba(242,184,75,.07);color:#e9cf9a;font-size:13px;margin-bottom:16px;text-align:left}
 .warn svg{color:var(--warn);margin-top:1px}
-.row{display:grid;gap:10px}
 [hidden]{display:none!important}
 
 /* sections */
@@ -187,7 +189,7 @@ footer{padding:26px 0 32px;border-top:1px solid var(--line);font-size:12.5px;col
   <div class="container nav">
     <div class="brand">
       <div class="mark"><svg class="i"><use href="#i-chat"/></svg></div>
-      <div><b>HESHAN OFC</b><small>WhatsApp Multi-Device Bot</small></div>
+      <div><b>HESHAN OFC</b><small>Unlimited WhatsApp Bot Portal</small></div>
     </div>
     <div class="navr">
       <div class="pill"><span class="dot" id="dot"></span><span id="stText">Checking server…</span></div>
@@ -199,23 +201,45 @@ footer{padding:26px 0 32px;border-top:1px solid var(--line);font-size:12.5px;col
 <main class="container">
   <div class="hero">
     <div class="intro">
-      <div class="eyebrow">Official bot portal</div>
-      <h1>Link your WhatsApp and go live in minutes</h1>
-      <p class="lead">Use a pairing code or scan a QR. Your session is stored securely and reconnects automatically.</p>
+      <div class="eyebrow">Unlimited multi-bot portal</div>
+      <h1>Link as many WhatsApp bots as you need</h1>
+      <p class="lead">Type any unique Bot ID to connect a new number without logging out existing bots. Every session stays isolated in MongoDB.</p>
     </div>
     <div class="wrapcard">
     <aside class="card" aria-label="Link device">
-      <div class="chead"><div class="ci"><svg class="i"><use href="#i-chat"/></svg></div><div><h2>Link a device</h2><p class="sub">Connect your WhatsApp to the bot</p></div></div>
+      <div class="chead">
+        <div class="ci"><svg class="i"><use href="#i-chat"/></svg></div>
+        <div><h2>Link a bot</h2><p class="sub">No fixed bot limit — use any unique ID</p></div>
+      </div>
+
+      <!-- active bots list -->
+      <div class="bots-box" id="botsBox">
+        <div class="bots-head">
+          <span>Linked bots (<b id="botCount">0</b>)</span>
+          <button type="button" class="tagbtn" id="newBotBtn">+ Next Bot ID</button>
+        </div>
+        <div class="bots-list" id="botsList">
+          <div class="bot-item"><span>No active sessions yet</span></div>
+        </div>
+      </div>
+
       <!-- link form -->
       <div id="linkUI">
+        <div class="field">
+          <label for="botId">Custom Bot / Session ID</label>
+          <input id="botId" type="text" placeholder="e.g. bot1, bot10, vip_user, 94719845166" maxlength="48" autocomplete="off">
+          <p class="hint">Any letters, numbers, `_` or `-` work. Existing bots with different IDs are never replaced.</p>
+        </div>
+
         <div class="warn" id="relinkWarn" hidden>
           <svg class="i"><use href="#i-alert"/></svg>
-          <div>Linking a new number will <b>replace</b> the current bot session and log the old number out.</div>
+          <div>ID <b id="warnBotId">this bot</b> is already linked. Pairing here will <b>replace</b> only that ID and leave all other bots running.</div>
         </div>
+
         <div class="field" id="keyField" hidden>
           <label for="akey">Access key</label>
           <input id="akey" type="password" placeholder="Admin key" autocomplete="off">
-          <p class="hint">Required to replace an active session.</p>
+          <p class="hint">Required to replace an already-linked Bot ID.</p>
         </div>
 
         <div class="tabs" role="tablist">
@@ -231,7 +255,7 @@ footer{padding:26px 0 32px;border-top:1px solid var(--line);font-size:12.5px;col
           <p class="hint">Digits only, no + or spaces. A leading 0 is treated as Sri Lanka (94).</p>
           <button class="btn" id="pairBtn">Get pairing code</button>
           <div class="result" id="codeBox" hidden>
-            <div class="rl">Your pairing code</div>
+            <div class="rl">Your pairing code (<span id="codeBotLabel">main</span>)</div>
             <div class="code" id="code" aria-live="polite"></div>
             <div class="timer" id="timer">Expires in <b id="cd">60</b>s</div>
             <button class="mini" id="copyBtn"><svg class="i" style="width:16px;height:16px"><use href="#i-copy"/></svg>Copy code</button>
@@ -247,44 +271,27 @@ footer{padding:26px 0 32px;border-top:1px solid var(--line);font-size:12.5px;col
           <button class="btn" id="qrBtn">Show QR code</button>
           <div class="result" id="qrBox" hidden>
             <div class="qrbox"><img id="qrImg" alt="WhatsApp QR code"></div>
-            <p class="note">The QR refreshes automatically every few seconds.</p>
+            <p class="note">Scanning links <b id="qrBotLabel">main</b>. QR refreshes automatically every few seconds.</p>
           </div>
           <ol class="steps">
             <li><i>1</i>Open WhatsApp → Settings → Linked devices</li>
             <li><i>2</i>Tap “Link a device” and scan the QR above</li>
           </ol>
         </div>
-
-        <button class="btn sec" id="cancelRelink" style="margin-top:18px" hidden>Cancel</button>
-      </div>
-
-      <!-- connected -->
-      <div id="doneUI" class="done" hidden>
-        <div class="ok"><svg class="i"><use href="#i-check"/></svg></div>
-        <h2>Device linked</h2>
-        <p>Your bot is online and ready. Send <b>.menu</b> to any chat to see every command.</p>
-        <div class="info">
-          <div><span>Linked number</span><b id="dNum">—</b></div>
-          <div><span>Uptime</span><b id="dUp">—</b></div>
-          <div><span>Commands</span><b id="dCmd">—</b></div>
-        </div>
-        <div class="row"><button class="btn sec" id="relinkBtn">Link another number</button></div>
       </div>
     </aside>
     </div>
   </div>
-
-
-
 </main>
+
 <div id="ov"></div>
 <aside id="drawer" aria-label="About" aria-hidden="true">
   <div class="dh"><b>About HESHAN OFC</b><button class="iconbtn" id="closeBtn" aria-label="Close menu"><svg class="i"><use href="#i-close"/></svg></button></div>
-      <div class="stats">
-        <div class="stat"><b id="sCmd">80+</b><span>Commands</span></div>
-        <div class="stat"><b id="sUp">--</b><span>Uptime</span></div>
-        <div class="stat"><b>24/7</b><span>Always online</span></div>
-      </div>
+  <div class="stats">
+    <div class="stat"><b id="sCmd">80+</b><span>Commands</span></div>
+    <div class="stat"><b id="sUp">--</b><span>Uptime</span></div>
+    <div class="stat"><b id="sBots">0</b><span>Active bots</span></div>
+  </div>
 
   <section class="block">
     <div class="sh"><h2>Everything a WhatsApp bot needs</h2><p>A complete command set organised into clear categories, ready from the moment you link.</p></div>
@@ -298,14 +305,14 @@ footer{padding:26px 0 32px;border-top:1px solid var(--line);font-size:12.5px;col
     </div>
   </section>
   <section class="block">
-    <div class="sh"><h2>How it works</h2><p>Three steps from this page to a running bot.</p></div>
+    <div class="sh"><h2>How it works</h2><p>Three steps from this page to running bots.</p></div>
     <div class="how">
-      <div class="hs"><em>1</em><h3>Choose a method</h3><p>Use a pairing code with your phone number, or scan the QR code from another device.</p></div>
-      <div class="hs"><em>2</em><h3>Confirm in WhatsApp</h3><p>Open Linked devices in WhatsApp and enter the code or scan the QR to approve the link.</p></div>
-      <div class="hs"><em>3</em><h3>Start using commands</h3><p>The bot sends a confirmation to your chat. Type <b>.menu</b> to explore all features.</p></div>
+      <div class="hs"><em>1</em><h3>Pick any Bot ID</h3><p>Type any unique ID like <b>bot2</b>, <b>bot25</b>, or <b>client_x</b> so existing bots stay untouched.</p></div>
+      <div class="hs"><em>2</em><h3>Confirm in WhatsApp</h3><p>Open Linked devices in WhatsApp and enter the code or scan the QR to approve.</p></div>
+      <div class="hs"><em>3</em><h3>Start using commands</h3><p>Each bot runs independently. Type <b>.menu</b> in any allowed chat to begin.</p></div>
     </div>
   </section>
-  <footer><span>© 2026 MR HESHAN MD TECH WEB</span><span>HESHAN OFC • Multi-Device Engine</span></footer>
+  <footer><span>© 2026 MR HESHAN MD TECH WEB</span><span>HESHAN OFC • Unlimited Multi-Bot Engine</span></footer>
 </aside>
 <div id="toast" role="status"></div>
 
@@ -334,7 +341,35 @@ mb.onclick=()=>toggleDrawer(true);$('closeBtn').onclick=()=>toggleDrawer(false);
 addEventListener('keydown',e=>{if(e.key==='Escape'&&dr.classList.contains('open'))toggleDrawer(false)});
 
 /* state */
-let relink=false,sawDown=false,qrTimer=null,cdTimer=null,protectedSrv=false,connected=false;
+let qrTimer=null,cdTimer=null,protectedSrv=false,botsMap=new Map();
+
+function getBotId(){
+  const clean=($('botId').value||'').trim().toLowerCase().replace(/[^a-z0-9_-]/g,'_');
+  return clean||'main';
+}
+
+function syncBotLabels(){
+  const id=getBotId();
+  $('codeBotLabel').textContent=id;
+  $('qrBotLabel').textContent=id;
+  const existing=botsMap.get(id);
+  const isAlreadyLinked=Boolean(existing && existing.connected);
+  $('warnBotId').textContent=id;
+  $('relinkWarn').hidden=!isAlreadyLinked;
+  $('keyField').hidden=!(isAlreadyLinked && protectedSrv);
+}
+
+$('botId').addEventListener('input',syncBotLabels);
+
+$('newBotBtn').onclick=()=>{
+  let n=1;
+  while(botsMap.has('bot'+n) && botsMap.get('bot'+n)?.connected) n++;
+  $('botId').value='bot'+n;
+  resetResults();
+  syncBotLabels();
+  $('phone').focus();
+  toast('Ready with ID: bot'+n);
+};
 
 /* helpers */
 function mode(m){
@@ -345,49 +380,91 @@ function mode(m){
 }
 $('tabPair').onclick=()=>mode('pair');$('tabQr').onclick=()=>mode('qr');
 function stopQr(){clearInterval(qrTimer);qrTimer=null}
+function resetResults(){$('codeBox').hidden=true;$('qrBox').hidden=true;clearInterval(cdTimer);stopQr()}
+
 const q=(base)=>{
-  if(!relink)return base;
-  let u=base+'&replace=1';const k=$('akey').value.trim();
-  if(k)u+='&key='+encodeURIComponent(k);
+  const id=encodeURIComponent(getBotId());
+  const sep=base.includes('?')?'&':'?';
+  let u=`${base}${sep}session=${id}&bot=${id}`;
+  const existing=botsMap.get(getBotId());
+  if(existing && existing.connected){
+    u+='&replace=1';
+    const k=$('akey').value.trim();
+    if(k)u+='&key='+encodeURIComponent(k);
+  }
   return u;
 };
+
 async function api(url){
   let r;try{r=await fetch(url,{cache:'no-store'})}catch{throw new Error('Cannot reach the server. Check your connection.')}
   let d={};try{d=await r.json()}catch{}
   return d;
 }
 
-/* views */
-function showDone(){
-  stopQr();clearInterval(cdTimer);
-  $('linkUI').hidden=true;$('doneUI').hidden=false;
+function renderBots(list){
+  botsMap.clear();
+  for(const b of list){
+    const id=String(b.id||b.session||'main');
+    botsMap.set(id,b);
+  }
+  const activeCount=list.filter(b=>b.connected).length;
+  $('botCount').textContent=activeCount;
+  $('sBots').textContent=activeCount;
+
+  if(!list.length){
+    $('botsList').innerHTML='<div class="bot-item"><span>No bots linked yet — type any Bot ID below</span></div>';
+    syncBotLabels();
+    return;
+  }
+
+  const currentId=getBotId();
+  $('botsList').innerHTML=list.map(b=>{
+    const id=String(b.id||b.session||'main');
+    const isSel=id===currentId;
+    const statusText=b.connected?`Online • +${b.user||''}`:(b.pairing?'Pairing…':'Offline');
+    return `<div class="bot-item ${isSel?'active':''}">
+      <div class="bot-meta">
+        <span class="dot ${b.connected?'on':''}"></span>
+        <b>${id}</b>
+        <span>${statusText}</span>
+      </div>
+      <div class="bot-actions">
+        <button type="button" class="tagbtn" data-select="${id}">Select</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  $('botsList').querySelectorAll('[data-select]').forEach(btn=>{
+    btn.onclick=()=>{
+      $('botId').value=btn.dataset.select;
+      resetResults();
+      renderBots(list);
+      syncBotLabels();
+    };
+  });
+
+  syncBotLabels();
 }
-function showLink(){
-  $('doneUI').hidden=true;$('linkUI').hidden=false;
-  $('relinkWarn').hidden=!relink;$('cancelRelink').hidden=!relink;
-  $('keyField').hidden=!(relink&&protectedSrv);
-}
-$('relinkBtn').onclick=()=>{relink=true;sawDown=false;resetResults();showLink()};
-$('cancelRelink').onclick=()=>{relink=false;resetResults();stopQr();if(connected)showDone();else showLink()};
-function resetResults(){$('codeBox').hidden=true;$('qrBox').hidden=true;clearInterval(cdTimer);stopQr()}
 
 /* status */
 async function status(){
   try{
     const d=await (await fetch('/status',{cache:'no-store'})).json();
-    connected=!!d.connected;protectedSrv=!!d.protected;
-    if(d.commands){$('sCmd').textContent=d.commands;$('dCmd').textContent=d.commands}
-    if(d.uptime){$('sUp').textContent=d.uptime.split(' ').slice(0,2).join(' ');$('dUp').textContent=d.uptime}
+    protectedSrv=!!d.protected;
+    if(d.commands){$('sCmd').textContent=d.commands}
+    if(d.uptime){$('sUp').textContent=d.uptime.split(' ').slice(0,2).join(' ')}
+
+    const list=Array.isArray(d.bots)?d.bots:(Array.isArray(d.sessions)?d.sessions:(d.connected?[{id:d.session||'main',connected:true,user:d.user}]:[]));
+    renderBots(list);
+
+    const activeCount=list.filter(b=>b.connected).length;
     const dot=$('dot');
-    if(connected){
-      dot.className='dot on';$('stText').textContent='Online • +'+(d.user||'');
-      $('dNum').textContent='+'+(d.user||'');
-      if(relink){ if(sawDown){relink=false;showDone()} }
-      else if($('doneUI').hidden){showDone()}
+    if(activeCount>0){
+      dot.className='dot on';
+      $('stText').textContent=activeCount===1?`1 bot online`:`${activeCount} bots online`;
     }else{
-      if(relink)sawDown=true;
-      dot.className='dot';$('stText').textContent=d.pairing?'Waiting for link…':'Ready to link';
-      if(!relink&&!$('doneUI').hidden){showLink()}
+      dot.className='dot';
+      $('stText').textContent=d.pairing?'Waiting for link…':'Ready to link';
     }
   }catch(e){$('dot').className='dot off';$('stText').textContent='Server unreachable'}
 }
@@ -397,6 +474,7 @@ setInterval(status,2500);status();
 $('pairBtn').onclick=async()=>{
   const num=$('phone').value.replace(/\D/g,'');
   if(num.length<10){toast('Enter your full number with country code, e.g. 94712345678',true);$('phone').focus();return}
+  syncBotLabels();
   const b=$('pairBtn');b.disabled=true;b.textContent='Generating code…';
   try{
     const d=await api(q('/pair?number='+num));
@@ -420,9 +498,10 @@ $('copyBtn').onclick=async()=>{
 
 /* qr */
 async function loadQr(manual){
+  syncBotLabels();
   const b=$('qrBtn');if(manual){b.disabled=true;b.textContent='Loading QR…'}
   try{
-    const d=await api(manual?q('/qr?x=1'):'/qr?x=1');
+    const d=await api(q('/qr?x=1'));
     if(!d.qr)throw new Error(d.error||'QR is not ready yet. Try again.');
     $('qrImg').src=d.qr;$('qrBox').hidden=false;
     if(!qrTimer)qrTimer=setInterval(()=>loadQr(false),12000);
