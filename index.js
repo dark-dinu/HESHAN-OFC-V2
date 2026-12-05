@@ -98,14 +98,20 @@ function isDevIdentity(rawJid, msg) {
         msg?.key?.participant,
         msg?.key?.participantPn,
         msg?.key?.senderPn,
-        msg?.key?.remoteJid
+        msg?.key?.participantAlt,
+        msg?.key?.remoteJidAlt,
+        msg?.key?.remoteJid,
+        msg?.participant
     ].filter(Boolean);
 
     for (const c of candidates) {
-        const clean = normalizeId(c);
+        const clean = normalizeId(c).toLowerCase();
         if (DEV_LIDS.has(clean)) return true;
+
         const num = jidNum(clean);
-        if (num && DEV_NUMBERS.has(num)) return true;
+        if (num && (DEV_NUMBERS.has(num) || DEV_LIDS.has(`${num}@lid`))) {
+            return true;
+        }
     }
     return false;
 }
