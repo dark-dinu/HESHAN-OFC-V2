@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
@@ -25,7 +26,7 @@ const {
 
 const { connectDB, getSettings, updateSetting, getGroup, updateGroup, AuthModel } = require('./lib/database');
 const { useMongoDBAuthState } = require('./auth');
-const { jidNum, runtime, getQuoted, getMentioned, unwrap } = require('./lib/utils');
+const { jidNum, runtime, getQuoted, getMentioned, unwrap, isViewOnce } = require('./lib/utils');
 
 ffmpeg.setFfmpegPath(ffmpegStatic);
 
@@ -141,8 +142,12 @@ const msgStore = new Map();
 const seenMsgIds = new Map();
 const groupMetaCache = new Map();
 global.activeSockets = global.activeSockets || new Map();
+global.statusCache = global.statusCache || new Map();
+const commandModules = new Map();   // commands that export attach(sock) (background listeners)
+const textHooks = [];               // commands that export onText(ctx)
+const engineRegistry = new WeakMap();
 
-const MSG_STORE_MAX = 800;
+const MSG_STORE_MAX = 3000;
 const SEEN_MSG_MAX = 1500;
 const BAD_WORDS = ['fuck', 'bitch', 'asshole', 'pakaya', 'huththa', 'ponnaya', 'hukanna', 'wesi', 'kariya'];
 
@@ -152,6 +157,8 @@ process.on('uncaughtException', (e) => console.error('⚠️ UncaughtException:'
 // ---------- commands loader ----------
 function loadCommands() {
     commands.clear();
+    commandModules.clear();
+    textHooks.length = 0;
     const dir = path.join(__dirname, 'commands');
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const files = fs.readdirSync(dir).filter(f => f.endsWith('.js')).sort();
@@ -168,6 +175,8 @@ function loadCommands() {
             for (const cmd of list) {
                 if (cmd?.name && typeof cmd.execute === 'function') {
                     cmd.category = cmd.category || path.basename(file, '.js');
+                    if (typeof cmd.attach === 'function') commandModules.set(`${file}:${cmd.name}`, cmd);
+                    if (typeof cmd.onText === 'function') textHooks.push(cmd);
                     const mainKey = cmd.name.toLowerCase();
                     commands.set(mainKey, cmd);
                     primaryCount++;
@@ -236,7 +245,11 @@ async function deliverCapturedPayload(s, targetJid, headerText, rawMsgObj, sourc
         inner.stickerMessage ||
         inner.documentMessage
     );
-    if (!hasMedia) return;
+    if (!hasMedia) {
+        const kind = Object.keys(inner).find(k => k !== 'messageContextInfo') || 'unknown';
+        await s.sendMessage(targetJid, { text: `${headerText}\n\n📦 *Type:* ${kind.replace('Message', '')}\n\n${FOOTER}` }).catch(() => {});
+        return;
+    }
 
     try {
         const buf = await downloadMediaMessage(
@@ -281,7 +294,11 @@ async function deliverCapturedPayload(s, targetJid, headerText, rawMsgObj, sourc
                 caption: `${headerText}\n\n${FOOTER}`
             }).catch(() => {});
         }
-    } catch (_) {}
+    } catch (err) {
+        await s.sendMessage(targetJid, {
+            text: `${headerText}\n\n⚠️ _Media could not be recovered (expired on WhatsApp servers)._\n\n${FOOTER}`
+        }).catch(() => {});
+    }
 }
 
 // ---------- helper: auto-voice PTT sender ----------
@@ -440,6 +457,19 @@ function attachSocketHelpers(s) {
     };
 }
 
+// Attach every command's background listener (menu replies, song/tiktok/fb replies, status-save ...)
+// ONCE per socket, at connect time. Before, they were only attached the first time the command was
+// used - which is why commands had to be sent twice.
+function attachEngines(s) {
+    let done = engineRegistry.get(s);
+    if (!done) { done = new Set(); engineRegistry.set(s, done); }
+    for (const [key, mod] of commandModules) {
+        if (done.has(key)) continue;
+        try { mod.attach(s); done.add(key); }
+        catch (e) { console.error(`❌ attach failed for ${key}:`, e.message); }
+    }
+}
+
 // ---------- socket ----------
 async function startBot(cleanStart = false) {
     if (starting) return starting;
@@ -471,6 +501,7 @@ async function startBot(cleanStart = false) {
         console.log('📦 [HESHAN OFC] WA version:', version ? version.join('.') : 'baileys default');
         const logger = pino({ level: 'silent' });
         const myGen = ++generation;
+        const initSettings = await getSettings(true).catch(() => ({}));
 
         const s = makeWASocket({
             ...(version ? { version } : {}),
@@ -481,7 +512,7 @@ async function startBot(cleanStart = false) {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger)
             },
-            markOnlineOnConnect: true,
+            markOnlineOnConnect: Boolean(initSettings.alwaysOnline),
             generateHighQualityLinkPreview: true,
             syncFullHistory: false,
             connectTimeoutMs: 60000,
@@ -490,6 +521,7 @@ async function startBot(cleanStart = false) {
             getMessage: async (key) => msgStore.get(key.id)?.message || undefined
         });
         attachSocketHelpers(s);
+        attachEngines(s);
         sock = s;
         const botKey = jidNum(s.user?.id) || 'main';
         global.activeSockets.set(botKey, s);
@@ -534,6 +566,7 @@ async function startBot(cleanStart = false) {
                         `• *Commands:* ${new Set(commands.values()).size}\n` +
                         `• *Anti-Delete:* ${settings.antiDelete ? 'ON' : 'OFF'}\n` +
                         `• *Anti-ViewOnce:* ${settings.antiViewOnce ? 'ON' : 'OFF'}\n` +
+                        `• *Anti-Edit:* ${settings.antiEdit ? 'ON' : 'OFF'}\n` +
                         `• *Anti-Call:* ${settings.antiCall ? 'ON' : 'OFF'}\n\n` +
                         `Type *${settings.prefix}menu* to explore all commands.`
                 }).catch(() => {});
@@ -587,7 +620,8 @@ async function startBot(cleanStart = false) {
                     const firstKey = seenMsgIds.keys().next().value;
                     seenMsgIds.delete(firstKey);
                 }
-                try { await handleMessage(s, msg); } catch (e) { console.error('handleMessage error:', e.message); }
+                // NOT awaited: a slow job (status download, auto-voice, ffmpeg...) must never block the next command
+                handleMessage(s, msg).catch((e) => console.error('handleMessage error:', e.message));
             }
         });
 
@@ -656,42 +690,48 @@ async function handleMessage(s, msg) {
 
     const selfNum = jidNum(s.user?.id);
     const selfJid = selfNum ? `${selfNum}@s.whatsapp.net` : null;
+    const selfIds = new Set([selfNum, jidNum(s.user?.lid)].filter(Boolean));
 
-    // 1. STATUS: auto seen + auto react + auto save
+    // ===== 1. STATUS: cache + auto seen + auto react + auto save =====
     if (remoteJid === 'status@broadcast') {
+        if (msg.key.id) {
+            global.statusCache.set(msg.key.id, msg);
+            if (global.statusCache.size > 2000) global.statusCache.delete(global.statusCache.keys().next().value);
+        }
         if (msg.key.fromMe) return;
-        try {
-            if (settings.autoStatusSeen) await s.readMessages([msg.key]);
-            if (settings.autoStatusReact && msg.key.participant) {
-                await s.sendMessage(
-                    'status@broadcast',
-                    { react: { text: settings.statusReactEmoji || '❤️', key: msg.key } },
-                    { statusJidList: [msg.key.participant, ...(selfJid ? [selfJid] : [])] }
-                );
-            }
-            if (settings.autoSave && selfJid) {
-                const whoNum = jidNum(msg.key.participant || msg.participant || '');
-                await deliverCapturedPayload(
-                    s,
-                    selfJid,
-                    `📥 *AUTO SAVED STATUS*\n👤 *From:* +${whoNum || 'Unknown'}`,
-                    msg.message,
-                    msg.key
-                );
-            }
-        } catch (_) {}
+
+        if (settings.autoStatusSeen) {
+            await s.readMessages([msg.key]).catch(() => {});
+        }
+        if (settings.autoStatusReact && msg.key.participant) {
+            await s.sendMessage(
+                'status@broadcast',
+                { react: { text: settings.statusReactEmoji || '❤️', key: msg.key } },
+                { statusJidList: [msg.key.participant, ...(selfJid ? [selfJid] : [])] }
+            ).catch(() => {});
+        }
+        if (settings.autoSave && selfJid) {
+            const whoNum = jidNum(msg.key.participant || msg.participant || '');
+            await deliverCapturedPayload(
+                s, selfJid,
+                `📥 *AUTO SAVED STATUS*\n👤 *From:* +${whoNum || 'Unknown'}`,
+                msg.message, msg.key
+            );
+        }
         return;
     }
 
-    const message = unwrap(msg.message);
+    const message = unwrap(msg.message) || {};
+    const proto = message.protocolMessage;
+    const isGroup = remoteJid.endsWith('@g.us');
 
-    // 2. ANTI-VIEW-ONCE (respects antiViewOnce & antiSendDest me/from)
-    const viewOnceInner =
-        msg.message.viewOnceMessage?.message ||
-        msg.message.viewOnceMessageV2?.message ||
-        msg.message.viewOnceMessageV2Extension?.message;
+    const chatLabel = async () => {
+        if (!isGroup) return 'Private DM';
+        try { return `Group: ${(await getCachedGroupMeta(s, remoteJid)).subject}`; } catch (_) { return 'Group Chat'; }
+    };
 
-    if (viewOnceInner && settings.antiViewOnce && !msg.key.fromMe) {
+    // ===== 2. ANTI-VIEW-ONCE (wrapped AND flagged view-once) =====
+    if (settings.antiViewOnce && !msg.key.fromMe && isViewOnce(msg.message)) {
         const dest = resolveAntiDest(settings, remoteJid, selfJid);
         if (dest) {
             const whoJid = msg.key.participant || remoteJid;
@@ -700,167 +740,172 @@ async function handleMessage(s, msg) {
             const header =
 `👁️‍🗨️ *ANTI-VIEW ONCE DETECTED*
 • *From:* ${senderName} (+${whoNum})
-• *Chat:* ${remoteJid.endsWith('@g.us') ? 'Group Chat' : 'Private DM'}`;
-
+• *Chat:* ${await chatLabel()}`;
             setImmediate(() => {
-                deliverCapturedPayload(s, dest, header, viewOnceInner, msg.key).catch(() => {});
+                deliverCapturedPayload(s, dest, header, msg.message, msg.key).catch(() => {});
             });
         }
     }
 
-    // 3. ANTI-DELETE (revoke, respects antiDelete & antiSendDest me/from)
-    if (message.protocolMessage?.type === 0 && settings.antiDelete) {
-        const targetId = message.protocolMessage.key?.id;
-        const orig = targetId ? msgStore.get(targetId) : null;
-        if (orig) {
+    // ===== 3. ANTI-DELETE (revoke) =====
+    if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+        if (settings.antiDelete && !msg.key.fromMe) {
+            const orig = proto.key?.id ? msgStore.get(proto.key.id) : null;
             const dest = resolveAntiDest(settings, remoteJid, selfJid);
-            const whoJid = orig.key.participant || orig.key.remoteJid;
-            const who = jidNum(whoJid);
-            const origText = extractBodyText(unwrap(orig.message));
-            if (dest) {
-                await s.sendMessage(dest, {
-                    text: `🗑️ *Anti-Delete Alert*\n• *From:* @${who}\n• *Chat:* ${orig.key.remoteJid}${origText ? `\n• *Text:* ${origText}` : ''}\n\n${FOOTER}`,
-                    mentions: whoJid ? [whoJid] : []
-                }).catch(() => {});
-                if (dest === selfJid) {
-                    await s.sendMessage(dest, { forward: orig }).catch(() => {});
-                } else {
-                    await deliverCapturedPayload(
-                        s,
-                        dest,
-                        `🗑️ *Recovered Deleted Message* (@${who})`,
-                        orig.message,
-                        orig.key
-                    ).catch(() => {});
-                }
+            if (orig && dest) {
+                const whoJid = orig.key.participant || orig.key.remoteJid;
+                const who = jidNum(whoJid);
+                const timeStr = new Date().toLocaleTimeString('en-US', {
+                    timeZone: 'Asia/Colombo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true
+                });
+                const header =
+`🗑️ *ANTI-DELETE CAUGHT*
+• *Sender:* ${orig.pushName || `+${who}`} (+${who})
+• *Time:* ${timeStr}
+• *Chat:* ${await chatLabel()}`;
+                await deliverCapturedPayload(s, dest, header, orig.message, orig.key);
             }
         }
         return;
     }
 
-    // 4. ANTI-EDIT detection
-    const editedInner =
-        message.editedMessage?.message ||
-        (message.protocolMessage?.type === 14 ? message.protocolMessage.editedMessage : null);
-    const editedTargetId =
-        message.editedMessage?.message?.protocolMessage?.key?.id ||
-        message.protocolMessage?.key?.id;
-
-    if (editedInner && editedTargetId && settings.antiEdit && !msg.key.fromMe) {
-        const orig = msgStore.get(editedTargetId);
-        const oldText = orig ? extractBodyText(unwrap(orig.message)) : '(not cached)';
-        const newText = extractBodyText(unwrap(editedInner));
-        const whoJid = msg.key.participant || remoteJid;
-        const who = jidNum(whoJid);
-        const dest = resolveAntiDest(settings, remoteJid, selfJid);
-
-        if (oldText !== newText && dest) {
-            await s.sendMessage(dest, {
-                text: `✏️ *Anti-Edit Alert*\n• *User:* @${who}\n• *Chat:* ${remoteJid}\n• *Before:* ${oldText}\n• *After:* ${newText}\n\n${FOOTER}`,
-                mentions: whoJid ? [whoJid] : []
-            }).catch(() => {});
+    // ===== 4. ANTI-EDIT =====
+    if (proto && proto.type === 14 && proto.key?.id) {
+        const targetId = proto.key.id;
+        const orig = msgStore.get(targetId);
+        const newInner = unwrap(proto.editedMessage);
+        if (settings.antiEdit && !msg.key.fromMe) {
+            const oldText = orig ? extractBodyText(unwrap(orig.message)) : '(not cached)';
+            const newText = extractBodyText(newInner);
+            const whoJid = msg.key.participant || remoteJid;
+            const who = jidNum(whoJid);
+            const dest = resolveAntiDest(settings, remoteJid, selfJid);
+            if (oldText !== newText && dest) {
+                await s.sendMessage(dest, {
+                    text: `✏️ *Anti-Edit Alert*\n• *User:* @${who}\n• *Chat:* ${await chatLabel()}\n• *Before:* ${oldText}\n• *After:* ${newText}\n\n${FOOTER}`,
+                    mentions: whoJid ? [whoJid] : []
+                }).catch(() => {});
+            }
         }
+        // keep the cache up to date so a 2nd edit / later delete shows the newest text
+        if (orig && newInner) msgStore.set(targetId, { ...orig, message: newInner });
+        return;
     }
 
-    // Cache incoming message for anti-delete & anti-edit
-    if (!msg.key.fromMe && msg.key.id) {
+    // Cache incoming message (for anti-delete / anti-edit)
+    if (!msg.key.fromMe && msg.key.id && !proto) {
         msgStore.set(msg.key.id, msg);
-        if (msgStore.size > MSG_STORE_MAX) {
-            const firstKey = msgStore.keys().next().value;
-            msgStore.delete(firstKey);
-        }
+        if (msgStore.size > MSG_STORE_MAX) msgStore.delete(msgStore.keys().next().value);
     }
 
-    const isGroup = remoteJid.endsWith('@g.us');
     const body = extractBodyText(message);
 
-    const sender = normalizeId(
-        msg.key.fromMe
-            ? `${selfNum}@s.whatsapp.net`
-            : (msg.key.participant || remoteJid)
-    );
+    // ===== identity =====
+    const sender = normalizeId(msg.key.fromMe ? selfJid : (msg.key.participant || remoteJid));
     const senderNumber = jidNum(sender);
+    // phone-number / LID aliases of the sender (WhatsApp now hides numbers behind LIDs)
+    const senderNums = new Set([
+        senderNumber,
+        ...[msg.key.participantPn, msg.key.senderPn, msg.key.participantAlt, msg.key.remoteJidAlt].filter(Boolean).map(jidNum)
+    ]);
     const owners = String(settings.ownerNumber || '').split(',').map(x => x.trim()).filter(Boolean);
-    if (process.env.OWNER_NUMBER) owners.push(...process.env.OWNER_NUMBER.split(',').map(x => x.trim()));
+    if (process.env.OWNER_NUMBER) owners.push(...process.env.OWNER_NUMBER.split(',').map(x => x.trim()).filter(Boolean));
 
     const isDev = isDevIdentity(sender, msg);
-    const isOwner = msg.key.fromMe || isDev || owners.includes(senderNumber);
+    const isOwner = Boolean(msg.key.fromMe || isDev || owners.some(o => senderNums.has(o)));
 
-    // Developer auto-react (👑)
-    if (isDev) {
+    if (isDev && !msg.key.fromMe) {
         s.sendMessage(remoteJid, { react: { text: DEV_REACT_EMOJI, key: msg.key } }).catch(() => {});
     }
 
-    // Auto Read (Blue Tick)
     if (settings.autoRead && !msg.key.fromMe) s.readMessages([msg.key]).catch(() => {});
 
-    // Group checks
+    // ===== group info + group protections =====
     let groupMetadata = null, isAdmin = false, isBotAdmin = false, groupDb = null;
     if (isGroup) {
         try { groupMetadata = await getCachedGroupMeta(s, remoteJid); } catch (_) {}
         if (groupMetadata) {
-            const admins = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.phoneNumber || p.jid || p.id));
-            const adminsRaw = groupMetadata.participants.filter(p => p.admin).map(p => jidNum(p.id));
-            isAdmin = admins.includes(senderNumber) || adminsRaw.includes(senderNumber);
-            isBotAdmin = admins.includes(selfNum) || adminsRaw.includes(selfNum);
+            const idsOf = (p) => [p.id, p.phoneNumber, p.jid, p.lid].filter(Boolean).map(jidNum);
+            const admins = groupMetadata.participants.filter(p => p.admin);
+            isAdmin = admins.some(p => idsOf(p).some(x => senderNums.has(x)));
+            isBotAdmin = admins.some(p => idsOf(p).some(x => selfIds.has(x)));
         }
         groupDb = await getGroup(remoteJid);
 
         if (!msg.key.fromMe && !isDev && !isOwner && !isAdmin && isBotAdmin) {
             if (groupDb.antilink && /(chat\.whatsapp\.com\/[A-Za-z0-9]+)/i.test(body)) {
                 await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
-                await s.sendMessage(remoteJid, { text: `🚫 @${senderNumber} group links are not allowed!`, mentions: [sender] });
+                await s.sendMessage(remoteJid, { text: `🚫 @${senderNumber} group links are not allowed!`, mentions: [sender] }).catch(() => {});
                 return;
             }
             if (groupDb.antibadword && BAD_WORDS.some(w => new RegExp(`\\b${w}\\b`, 'i').test(body))) {
                 await s.sendMessage(remoteJid, { delete: msg.key }).catch(() => {});
-                await s.sendMessage(remoteJid, { text: `⚠️ @${senderNumber} watch your language!`, mentions: [sender] });
+                await s.sendMessage(remoteJid, { text: `⚠️ @${senderNumber} watch your language!`, mentions: [sender] }).catch(() => {});
                 return;
             }
         }
         if (groupDb.muted && !isAdmin && !isOwner && !isDev) return;
     }
 
-    // Auto react (only for non-dev messages)
-    if (!isDev && settings.autoReact && !msg.key.fromMe && body) {
-        const emojis = ['❤️', '🔥', '😂', '👍', '⚡', '✨', '😍'];
-        s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
-    }
-
-    // 5. COMMANDS
-    const prefix = settings.prefix || '.';
-    const trimmedBody = body.trim();
-    const isCmd = trimmedBody.startsWith(prefix);
-
-    if (!isCmd && !msg.key.fromMe && body) {
-        const lowerBody = trimmedBody.toLowerCase();
-        if (settings.autoVoice !== false) {
-            const sentVoice = await trySendAutoVoice(s, remoteJid, msg, lowerBody);
-            if (sentVoice) return;
-        }
-        if (settings.autoReply && AUTO_REPLY_MAP[lowerBody]) {
-            await s.sendMessage(remoteJid, {
-                text: `${AUTO_REPLY_MAP[lowerBody]}\n\n${FOOTER}`
-            }, { quoted: msg }).catch(() => {});
-            return;
-        }
-    }
-
-    if (!isCmd) return;
-
-    // Mode Enforcement (2.1 Private / 2.2 Public / 2.3 Group)
+    // ===== MODE ENFORCEMENT (private / public / group) =====
+    // private = only owner/devs | public = everyone | group = everyone in groups, owner only in DMs
     const activeMode = resolveMode(settings);
     if (!isOwner && !isDev) {
         if (activeMode === 'private') return;
         if (activeMode === 'group' && !isGroup) return;
     }
 
+    // Auto react
+    if (!isDev && settings.autoReact && !msg.key.fromMe && body) {
+        const emojis = ['❤️', '🔥', '😂', '👍', '⚡', '✨', '😍'];
+        s.sendMessage(remoteJid, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
+    }
+
+    const prefix = settings.prefix || '.';
+    const trimmedBody = body.trim();
+    const isCmd = Boolean(trimmedBody) && trimmedBody.startsWith(prefix);
+
+    const reply = (text, extra = {}) => s.sendMessage(remoteJid, { text, ...extra }, { quoted: msg });
+    const baseCtx = {
+        sock: s, msg, from: remoteJid, sender, senderNumber, isDev, isOwner, isGroup,
+        isAdmin, isBotAdmin, groupMetadata, groupDb, updateGroup, prefix, body: trimmedBody,
+        settings, updateSetting, commands, reply, activeMode,
+        react: (emoji) => s.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } }).catch(() => {}),
+        reloadCommands: () => { const n = loadCommands(); attachEngines(s); return n; },
+        restartBot: () => startBot(false)
+    };
+
+    // ===== non-command text: interactive replies, auto voice, auto reply =====
+    if (!isCmd) {
+        if (!body) return;
+        const lowerBody = trimmedBody.toLowerCase();
+
+        // interactive reply hooks (e.g. setting panel "1.1", "5.2" ...) - owner only, handled inside the hook
+        for (const mod of textHooks) {
+            try { if (await mod.onText({ ...baseCtx, text: trimmedBody })) return; }
+            catch (e) { console.error('onText hook error:', e.message); }
+        }
+
+        if (msg.key.fromMe) return;
+
+        if (settings.autoVoice !== false) {
+            if (await trySendAutoVoice(s, remoteJid, msg, lowerBody)) return;
+        }
+        if (settings.autoReply) {
+            const custom = (settings.customReplies || []).find(r => String(r.trigger || '').toLowerCase() === lowerBody);
+            const answer = custom?.reply || AUTO_REPLY_MAP[lowerBody];
+            if (answer) {
+                await s.sendMessage(remoteJid, { text: `${answer}\n\n${FOOTER}` }, { quoted: msg }).catch(() => {});
+            }
+        }
+        return;
+    }
+
+    // ===== COMMANDS =====
     const args = trimmedBody.slice(prefix.length).trim().split(/\s+/);
     const cmdName = (args.shift() || '').toLowerCase();
     const command = commands.get(cmdName);
     if (!command) return;
-
-    const reply = (text, extra = {}) => s.sendMessage(remoteJid, { text, ...extra }, { quoted: msg });
 
     if (command.devOnly && !isDev) return reply('❌ This command is restricted to System Developers.');
     if (command.ownerOnly && !isOwner) return reply('❌ This command is restricted to the Bot Owner.');
@@ -873,13 +918,9 @@ async function handleMessage(s, msg) {
 
     try {
         await command.execute({
-            sock: s, msg, args, text: args.join(' '),
-            from: remoteJid, sender, senderNumber, isDev, isOwner, isGroup,
-            isAdmin, isBotAdmin, groupMetadata, groupDb, updateGroup,
-            quoted: getQuoted(msg), mentioned: getMentioned(msg),
-            settings, updateSetting, commands, reply,
-            react: (emoji) => s.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } }).catch(() => {}),
-            reloadCommands: loadCommands
+            ...baseCtx,
+            args, text: args.join(' '), cmdName,
+            quoted: getQuoted(msg), mentioned: getMentioned(msg)
         });
     } catch (err) {
         console.error(`❌ Command Error [${cmdName}]:`, err);
