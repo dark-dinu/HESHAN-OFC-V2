@@ -143,8 +143,8 @@ const seenMsgIds = new Map();
 const groupMetaCache = new Map();
 global.activeSockets = global.activeSockets || new Map();
 global.statusCache = global.statusCache || new Map();
-const commandModules = new Map();   // commands that export attach(sock) (background listeners)
-const textHooks = [];               // commands that export onText(ctx)
+const commandModules = new Map();
+const textHooks = [];
 const engineRegistry = new WeakMap();
 
 const MSG_STORE_MAX = 3000;
@@ -247,7 +247,9 @@ async function deliverCapturedPayload(s, targetJid, headerText, rawMsgObj, sourc
     );
     if (!hasMedia) {
         const kind = Object.keys(inner).find(k => k !== 'messageContextInfo') || 'unknown';
-        await s.sendMessage(targetJid, { text: `${headerText}\n\n📦 *Type:* ${kind.replace('Message', '')}\n\n${FOOTER}` }).catch(() => {});
+        await s.sendMessage(targetJid, {
+            text: `${headerText}\n\n📦 *Type:* ${kind.replace('Message', '')}\n\n${FOOTER}`
+        }).catch(() => {});
         return;
     }
 
@@ -294,7 +296,7 @@ async function deliverCapturedPayload(s, targetJid, headerText, rawMsgObj, sourc
                 caption: `${headerText}\n\n${FOOTER}`
             }).catch(() => {});
         }
-    } catch (err) {
+    } catch (_) {
         await s.sendMessage(targetJid, {
             text: `${headerText}\n\n⚠️ _Media could not be recovered (expired on WhatsApp servers)._\n\n${FOOTER}`
         }).catch(() => {});
@@ -457,9 +459,6 @@ function attachSocketHelpers(s) {
     };
 }
 
-// Attach every command's background listener (menu replies, song/tiktok/fb replies, status-save ...)
-// ONCE per socket, at connect time. Before, they were only attached the first time the command was
-// used - which is why commands had to be sent twice.
 function attachEngines(s) {
     let done = engineRegistry.get(s);
     if (!done) { done = new Set(); engineRegistry.set(s, done); }
@@ -620,7 +619,6 @@ async function startBot(cleanStart = false) {
                     const firstKey = seenMsgIds.keys().next().value;
                     seenMsgIds.delete(firstKey);
                 }
-                // NOT awaited: a slow job (status download, auto-voice, ffmpeg...) must never block the next command
                 handleMessage(s, msg).catch((e) => console.error('handleMessage error:', e.message));
             }
         });
@@ -730,7 +728,7 @@ async function handleMessage(s, msg) {
         try { return `Group: ${(await getCachedGroupMeta(s, remoteJid)).subject}`; } catch (_) { return 'Group Chat'; }
     };
 
-    // ===== 2. ANTI-VIEW-ONCE (wrapped AND flagged view-once) =====
+    // ===== 2. ANTI-VIEW-ONCE =====
     if (settings.antiViewOnce && !msg.key.fromMe && isViewOnce(msg.message)) {
         const dest = resolveAntiDest(settings, remoteJid, selfJid);
         if (dest) {
@@ -787,7 +785,6 @@ async function handleMessage(s, msg) {
                 }).catch(() => {});
             }
         }
-        // keep the cache up to date so a 2nd edit / later delete shows the newest text
         if (orig && newInner) msgStore.set(targetId, { ...orig, message: newInner });
         return;
     }
@@ -803,7 +800,6 @@ async function handleMessage(s, msg) {
     // ===== identity =====
     const sender = normalizeId(msg.key.fromMe ? selfJid : (msg.key.participant || remoteJid));
     const senderNumber = jidNum(sender);
-    // phone-number / LID aliases of the sender (WhatsApp now hides numbers behind LIDs)
     const senderNums = new Set([
         senderNumber,
         ...[msg.key.participantPn, msg.key.senderPn, msg.key.participantAlt, msg.key.remoteJidAlt].filter(Boolean).map(jidNum)
@@ -848,7 +844,6 @@ async function handleMessage(s, msg) {
     }
 
     // ===== MODE ENFORCEMENT (private / public / group) =====
-    // private = only owner/devs | public = everyone | group = everyone in groups, owner only in DMs
     const activeMode = resolveMode(settings);
     if (!isOwner && !isDev) {
         if (activeMode === 'private') return;
@@ -880,7 +875,6 @@ async function handleMessage(s, msg) {
         if (!body) return;
         const lowerBody = trimmedBody.toLowerCase();
 
-        // interactive reply hooks (e.g. setting panel "1.1", "5.2" ...) - owner only, handled inside the hook
         for (const mod of textHooks) {
             try { if (await mod.onText({ ...baseCtx, text: trimmedBody })) return; }
             catch (e) { console.error('onText hook error:', e.message); }
@@ -888,10 +882,10 @@ async function handleMessage(s, msg) {
 
         if (msg.key.fromMe) return;
 
-        if (settings.autoVoice !== false) {
+        if (settings.autoVoice === true) {
             if (await trySendAutoVoice(s, remoteJid, msg, lowerBody)) return;
         }
-        if (settings.autoReply) {
+        if (settings.autoReply === true) {
             const custom = (settings.customReplies || []).find(r => String(r.trigger || '').toLowerCase() === lowerBody);
             const answer = custom?.reply || AUTO_REPLY_MAP[lowerBody];
             if (answer) {
