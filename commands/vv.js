@@ -1,45 +1,45 @@
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const { unwrap } = require('../lib/utils');
 
 module.exports = {
     name: 'vv',
-    aliases: ['viewonce', 'readvo'],
-    description: 'Reveal View-Once images and videos',
-    async execute({ sock, msg, settings }) {
-        const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-        const viewOnce =
-            quoted?.viewOnceMessageV2?.message ||
-            quoted?.viewOnceMessage?.message ||
-            quoted?.viewOnceMessageV2Extension?.message ||
-            quoted;
+    aliases: ['viewonce', 'readvo', 'rvo', 'openvo'],
+    category: 'media',
+    description: 'Reveal View-Once images, videos and voice notes (reply to one)',
+    async execute({ sock, msg, settings, from, reply, react }) {
+        const ctx = msg.message?.extendedTextMessage?.contextInfo
+            || unwrap(msg.message)?.extendedTextMessage?.contextInfo;
+        const quoted = unwrap(ctx?.quotedMessage);
 
-        const isImage = !!viewOnce?.imageMessage;
-        const isVideo = !!viewOnce?.videoMessage;
+        const media =
+            (quoted?.imageMessage && { kind: 'image', m: quoted.imageMessage }) ||
+            (quoted?.videoMessage && { kind: 'video', m: quoted.videoMessage }) ||
+            (quoted?.audioMessage && { kind: 'audio', m: quoted.audioMessage });
 
-        if (!isImage && !isVideo) {
-            return await sock.sendMessage(msg.key.remoteJid, {
-                text: `👁️ Reply to a View-Once photo or video with *${settings.prefix}vv*`
-            }, { quoted: msg });
+        if (!media) {
+            return reply(`👁️ Reply to a View-Once photo / video / voice note with *${settings.prefix}vv*`);
         }
 
-        await sock.sendMessage(msg.key.remoteJid, { react: { text: '👁️', key: msg.key } });
-
+        await react('👁️');
         try {
-            const type = isImage ? 'image' : 'video';
-            const media = isImage ? viewOnce.imageMessage : viewOnce.videoMessage;
-            const stream = await downloadContentFromMessage(media, type);
+            const stream = await downloadContentFromMessage(media.m, media.kind);
+            const chunks = [];
+            for await (const c of stream) chunks.push(c);
+            const buffer = Buffer.concat(chunks);
+            if (!buffer.length) throw new Error('empty media (already expired)');
 
-            let buffer = Buffer.from([]);
-            for await (const chunk of stream) {
-                buffer = Buffer.concat([buffer, chunk]);
+            if (media.kind === 'audio') {
+                await sock.sendMessage(from, { audio: buffer, mimetype: media.m.mimetype || 'audio/ogg; codecs=opus', ptt: Boolean(media.m.ptt) }, { quoted: msg });
+            } else {
+                await sock.sendMessage(from, {
+                    [media.kind]: buffer,
+                    caption: media.m.caption || `_Revealed by ${settings.botName}_`
+                }, { quoted: msg });
             }
-
-            await sock.sendMessage(msg.key.remoteJid, {
-                [type]: buffer,
-                caption: media.caption || `_Revealed by ${settings.botName}_`
-            }, { quoted: msg });
+            await react('✅');
         } catch (err) {
-            console.error('[vv]', err);
-            await sock.sendMessage(msg.key.remoteJid, { text: '❌ Failed to unlock View-Once media.' }, { quoted: msg });
+            console.error('[vv]', err.message);
+            await reply(`❌ Failed to open the View-Once media: ${err.message}`);
         }
     }
 };
