@@ -3,12 +3,12 @@ const axios = require('axios');
 const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9046a920b';
 const BASE_URL = 'https://api.chamindu.site/api/v1/pastpapers';
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
 
 // Key format: `${botKey}:${chatId}:${listMsgId}` -> { items, query, at }
 const pendingByMsg = new Map();
 const boundSockets = new WeakSet();
 
-// Sinhala / informal / mixed terms -> normalized English subject & search keywords
 const SUBJECT_ALIASES = [
     { match: ['combined maths', 'combined math', 'maths', 'math', 'කම්බයින්ඩ්', 'සංයුක්ත ගණිතය', 'සංයුක්ත'], subject: 'combined-maths', terms: ['combined maths', 'a/l combined maths'] },
     { match: ['pure maths', 'pure math', 'ශුද්ධ ගණිතය'], subject: 'pure-maths', terms: ['pure maths', 'combined maths'] },
@@ -115,7 +115,7 @@ function normalizeQuery(rawInput) {
     };
 }
 
-function normalizePaperItems(payload, fallbackSubject = 'Past Paper') {
+function normalizePaperItems(payload) {
     const rawList =
         (Array.isArray(payload) ? payload : null) ||
         (Array.isArray(payload?.result) ? payload.result : null) ||
@@ -209,7 +209,7 @@ async function searchPastPapers(parsed) {
     for (const ep of endpoints) {
         try {
             const { data } = await axios.get(ep, { timeout: 15000 });
-            const items = normalizePaperItems(data, parsed.raw);
+            const items = normalizePaperItems(data);
             if (items.length) addItems(items);
             if (collected.length >= 15) break;
         } catch (_) {}
@@ -220,31 +220,81 @@ async function searchPastPapers(parsed) {
         .slice(0, 10);
 }
 
-async function fetchPaperInfoAndDownload(paperUrl) {
-    const ep = `${BASE_URL}/infodl?q=${encodeURIComponent(paperUrl)}&api_key=${API_KEY}`;
-    const { data } = await axios.get(ep, { timeout: 25000 });
+function collectCandidateUrls(obj, out = []) {
+    if (!obj) return out;
+    if (typeof obj === 'string') {
+        if (/^https?:\/\//i.test(obj)) out.push(obj.trim());
+        return out;
+    }
+    if (Array.isArray(obj)) {
+        for (const v of obj) collectCandidateUrls(v, out);
+        return out;
+    }
+    if (typeof obj === 'object') {
+        const priorityKeys = [
+            'download_url', 'downloadUrl', 'dl_url', 'dlUrl', 'pdf', 'pdf_url', 'pdfUrl',
+            'file_url', 'fileUrl', 'file', 'direct_url', 'directUrl', 'url', 'link'
+        ];
+        for (const k of priorityKeys) {
+            if (obj[k]) collectCandidateUrls(obj[k], out);
+        }
+        for (const [k, v] of Object.entries(obj)) {
+            if (!priorityKeys.includes(k)) collectCandidateUrls(v, out);
+        }
+    }
+    return out;
+}
+
+async function resolvePdfFromPage(pageUrl) {
+    try {
+        const { data } = await axios.get(pageUrl, {
+            timeout: 20000,
+            headers: { 'User-Agent': UA }
+        });
+        const html = typeof data === 'string' ? data : '';
+        if (!html) return null;
+        const matches = [...html.matchAll(/https?:\/\/[^\s"'<>]+\.pdf(?:\?[^\s"'<>]*)?/gi)].map(m => m[0]);
+        return matches[0] || null;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function downloadPaperFile(paperPageUrl) {
+    const ep = `${BASE_URL}/infodl?q=${encodeURIComponent(paperPageUrl)}&api_key=${API_KEY}`;
+    const { data } = await axios.get(ep, { timeout: 30000, headers: { 'User-Agent': UA } });
     const resObj = data?.result || data?.data || data || {};
+    const title = String(resObj?.title || resObj?.name || 'Past_Paper').trim();
 
-    const title = resObj?.title || resObj?.name || 'Past Paper';
-    const downloadUrl =
-        resObj?.download_url ||
-        resObj?.downloadUrl ||
-        resObj?.pdf ||
-        resObj?.pdf_url ||
-        resObj?.file_url ||
-        resObj?.file ||
-        resObj?.link ||
-        resObj?.url ||
-        paperUrl;
+    const candidates = [...new Set(collectCandidateUrls(resObj))];
+    for (const cand of candidates) {
+        const pdfUrl = /\.pdf(\?|$)/i.test(cand) ? cand : await resolvePdfFromPage(cand);
+        if (!pdfUrl) continue;
 
-    const extraInfo = [
-        resObj?.year ? `📅 *Year:* ${resObj.year}` : '',
-        resObj?.medium ? `🌐 *Medium:* ${resObj.medium}` : '',
-        resObj?.subject ? `📚 *Subject:* ${resObj.subject}` : '',
-        resObj?.size ? `📦 *Size:* ${resObj.size}` : ''
-    ].filter(Boolean).join('\n');
+        try {
+            const fileRes = await axios.get(pdfUrl, {
+                responseType: 'arraybuffer',
+                timeout: 45000,
+                maxRedirects: 5,
+                headers: { 'User-Agent': UA }
+            });
+            const buf = Buffer.from(fileRes.data);
+            const ct = String(fileRes.headers['content-type'] || '').toLowerCase();
+            const isPdfBytes = buf.slice(0, 4).toString('utf8') === '%PDF';
 
-    return { title, downloadUrl, extraInfo, raw: resObj };
+            if (buf.length > 500 && (ct.includes('pdf') || isPdfBytes || /\.pdf(\?|$)/i.test(pdfUrl))) {
+                const safeBase = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 75) || 'Past_Paper';
+                return {
+                    buffer: buf,
+                    fileName: `${safeBase}.pdf`,
+                    mimetype: 'application/pdf',
+                    title
+                };
+            }
+        } catch (_) {}
+    }
+
+    throw new Error('Could not fetch direct PDF file for this paper');
 }
 
 function attachListener(sock) {
@@ -280,42 +330,30 @@ function attachListener(sock) {
                 const chosen = entry.items[num - 1];
                 if (!chosen) continue;
 
-                await sock.sendMessage(chatId, { react: { text: '📄', key: msg.key } }).catch(() => {});
+                await sock.sendMessage(chatId, { react: { text: '📥', key: msg.key } }).catch(() => {});
 
                 const targetUrl = chosen.url || entry.items.find(x => x.url)?.url;
                 if (!targetUrl) {
                     await sock.sendMessage(chatId, {
-                        text: `📄 *${chosen.title}*\n\n⚠️ Direct link not available for this item.\n\n${FOOTER}`
+                        text: `⚠️ *${chosen.title}* සඳහා PDF file එක සොයාගත නොහැකි විය.\n\n${FOOTER}`
                     }, { quoted: msg });
                     continue;
                 }
 
-                const info = await fetchPaperInfoAndDownload(targetUrl);
-                const isDirectPdf = /\.pdf(\?|$)/i.test(info.downloadUrl);
-
-                if (isDirectPdf) {
-                    const safeName = `${info.title.replace(/[\\/:*?"<>|]/g, '').slice(0, 70) || 'past_paper'}.pdf`;
-                    await sock.sendMessage(chatId, {
-                        document: { url: info.downloadUrl },
-                        mimetype: 'application/pdf',
-                        fileName: safeName,
-                        caption: `📄 *${info.title}*\n${info.extraInfo ? info.extraInfo + '\n' : ''}\n${FOOTER}`
-                    }, { quoted: msg });
-                } else {
-                    await sock.sendMessage(chatId, {
-                        text:
-                            `📄 *${info.title}*\n` +
-                            (info.extraInfo ? `${info.extraInfo}\n` : '') +
-                            `🔗 *Link:* ${info.downloadUrl}\n\n${FOOTER}`
-                    }, { quoted: msg });
-                }
+                const file = await downloadPaperFile(targetUrl);
+                await sock.sendMessage(chatId, {
+                    document: file.buffer,
+                    mimetype: file.mimetype,
+                    fileName: file.fileName,
+                    caption: `📄 *${file.title}*\n\n${FOOTER}`
+                }, { quoted: msg });
 
                 await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } }).catch(() => {});
             } catch (err) {
                 console.error('[pastpaper-reply]', err.message);
                 await sock.sendMessage(msg.key.remoteJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
                 await sock.sendMessage(msg.key.remoteJid, {
-                    text: `❌ *Past Paper Error:* ${err.message}\n\n${FOOTER}`
+                    text: `❌ *Paper File Error:* ${err.message}\n\n${FOOTER}`
                 }, { quoted: msg }).catch(() => {});
             }
         }
@@ -326,7 +364,7 @@ module.exports = {
     name: 'pastpaper',
     aliases: ['paper', 'pastpapers', 'pp', 'papers'],
     category: 'education',
-    description: 'Search and download past papers in Sinhala or English',
+    description: 'Search and send past paper PDFs directly in Sinhala or English',
     attach: attachListener,
     async execute({ sock, msg, text, from, settings, reply, react }) {
         attachListener(sock);
@@ -370,7 +408,7 @@ module.exports = {
                 `┃\n` +
                 `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
                 `${lines}\n\n` +
-                `🔢 *Reply to this message with a number (1–${items.length}) to get the paper!*\n\n${FOOTER}`;
+                `🔢 *Reply to this message with a number (1–${items.length}) to get the PDF paper directly!*\n\n${FOOTER}`;
 
             const sent = await sock.sendMessage(from, { text: cardText }, { quoted: msg });
             const listMsgId = sent?.key?.id;
