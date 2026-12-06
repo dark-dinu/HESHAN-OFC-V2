@@ -5,8 +5,37 @@ const API_KEY = process.env.CHAMA_API_KEY || 'chama_api_9c55e3c6d014abbdf65054f9
 const FOOTER = '> *ᴩᴏᴡᴇᴇʀ ʙY ʜᴇꜱʜᴀɴ ᴏꜰᴄ*';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
 
-const pendingByChat = new Map();
+// Key format: `${botKey}:${chatId}:${cardMsgId}` -> tiktok pending item
+const pendingByCard = new Map();
 const boundSockets = new WeakSet();
+
+function getBotKey(sock) {
+    const num = String(sock?.user?.id || '').split(':')[0].split('@')[0];
+    const lid = String(sock?.user?.lid || '').split(':')[0].split('@')[0];
+    return sock?.sessionId || num || lid || 'default';
+}
+
+function getQuotedContext(msg) {
+    const m = msg?.message?.ephemeralMessage?.message || msg?.message;
+    const ctx =
+        m?.extendedTextMessage?.contextInfo ||
+        m?.imageMessage?.contextInfo ||
+        m?.videoMessage?.contextInfo ||
+        m?.documentMessage?.contextInfo ||
+        null;
+    return {
+        stanzaId: ctx?.stanzaId || null,
+        participant: ctx?.participant || null
+    };
+}
+
+function isMessageFromThisBot(sock, participantJid) {
+    if (!participantJid) return false;
+    const pNum = String(participantJid).split(':')[0].split('@')[0];
+    const selfNum = String(sock?.user?.id || '').split(':')[0].split('@')[0];
+    const selfLid = String(sock?.user?.lid || '').split(':')[0].split('@')[0];
+    return Boolean(pNum && ((selfNum && pNum === selfNum) || (selfLid && pNum === selfLid)));
+}
 
 function extractUrl(txt) {
     const m = String(txt || '').match(/https?:\/\/[^\s]+/i);
@@ -95,6 +124,8 @@ function attachListener(sock) {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
+        const botKey = getBotKey(sock);
+
         for (const msg of messages) {
             try {
                 if (!msg?.message || !msg?.key?.remoteJid) continue;
@@ -102,9 +133,19 @@ function attachListener(sock) {
                 const choice = (m.conversation || m.extendedTextMessage?.text || '').trim();
                 if (!['1', '2', '3'].includes(choice)) continue;
 
+                const { stanzaId, participant } = getQuotedContext(msg);
+                if (!stanzaId) continue;
+
                 const chatId = msg.key.remoteJid;
-                const entry = pendingByChat.get(chatId);
-                if (!entry || Date.now() - entry.at > 10 * 60 * 1000) continue;
+                const cardKey = `${botKey}:${chatId}:${stanzaId}`;
+                const entry = pendingByCard.get(cardKey);
+
+                // Only respond if replying directly to a TikTok card sent by THIS bot
+                if (!entry || !isMessageFromThisBot(sock, participant)) continue;
+                if (Date.now() - entry.at > 10 * 60 * 1000) {
+                    pendingByCard.delete(cardKey);
+                    continue;
+                }
 
                 await sock.sendMessage(chatId, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
                 let info = entry.data;
@@ -134,6 +175,7 @@ module.exports = {
     aliases: ['tt', 'ttdl', 'tik'],
     category: 'media',
     description: 'Download TikTok (1: No-WM, 2: WM, 3: Audio)',
+    attach: attachListener,
     async execute({ sock, msg, text, from, settings, reply, react }) {
         attachListener(sock);
         const q = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
@@ -163,6 +205,10 @@ module.exports = {
         }
         if (!sent) sent = await sock.sendMessage(from, { text: card }, { quoted: msg });
 
-        pendingByChat.set(from, { url, data: info, at: Date.now() });
+        const cardId = sent?.key?.id;
+        if (cardId) {
+            const botKey = getBotKey(sock);
+            pendingByCard.set(`${botKey}:${from}:${cardId}`, { url, data: info, at: Date.now() });
+        }
     }
 };
